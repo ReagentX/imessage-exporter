@@ -48,6 +48,7 @@ pub const OPTION_CLEARTEXT_PASSWORD: &str = "cleartext-password";
 pub const OPTION_CUSTOM_CONTACTS_DB_PATH: &str = "contacts-path";
 pub const OPTION_NO_PROGRESS: &str = "no-progress";
 pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
+pub const OPTION_NO_READ_RECEIPTS: &str = "no-read-receipts";
 
 // Other CLI Text
 pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
@@ -98,6 +99,8 @@ pub struct Options {
     pub show_progress: bool,
     /// Whether to stamp transcript and attachment files with message dates.
     pub use_message_times: bool,
+    /// Whether to include the "Read by" note in exported messages.
+    pub show_read_receipts: bool,
 }
 
 // Redact the cleartext backup password from debug output.
@@ -126,6 +129,7 @@ impl std::fmt::Debug for Options {
             .field("contacts_path", &self.contacts_path)
             .field("show_progress", &self.show_progress)
             .field("use_message_times", &self.use_message_times)
+            .field("show_read_receipts", &self.show_read_receipts)
             .finish()
     }
 }
@@ -151,6 +155,7 @@ impl Options {
         let contacts_path: Option<&String> = args.get_one(OPTION_CUSTOM_CONTACTS_DB_PATH);
         let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
         let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
+        let show_read_receipts = !args.get_flag(OPTION_NO_READ_RECEIPTS);
 
         // Build the export type
         let export_type: Option<ExportType> = match export_file_type {
@@ -175,6 +180,7 @@ impl Options {
                 (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
                 (!show_progress, OPTION_NO_PROGRESS),
                 (use_message_times, OPTION_USE_MESSAGE_TIMES),
+                (!show_read_receipts, OPTION_NO_READ_RECEIPTS),
             ];
             for (set, opt) in format_deps {
                 if set {
@@ -205,6 +211,7 @@ impl Options {
             (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
             (!show_progress, OPTION_NO_PROGRESS),
             (use_message_times, OPTION_USE_MESSAGE_TIMES),
+            (!show_read_receipts, OPTION_NO_READ_RECEIPTS),
         ];
         for (set, opt) in diag_conflicts {
             if diagnostic && set {
@@ -341,6 +348,7 @@ impl Options {
             contacts_path: contacts_path.cloned().map(PathBuf::from),
             show_progress,
             use_message_times,
+            show_read_receipts,
         })
     }
 
@@ -559,6 +567,13 @@ fn get_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .display_order(17),
         )
+        .arg(
+            Arg::new(OPTION_NO_READ_RECEIPTS)
+                .long(OPTION_NO_READ_RECEIPTS)
+                .help("Omit the \"Read by\" note from exported messages\nFor received messages: time from receipt to reading on this device\nFor sent messages: time from sending to delivery\n")
+                .action(ArgAction::SetTrue)
+                .display_order(18),
+        )
 }
 
 #[cfg(test)]
@@ -595,6 +610,7 @@ impl Options {
             // bars over test output.
             show_progress: false,
             use_message_times: false,
+            show_read_receipts: true,
         }
     }
 }
@@ -646,6 +662,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -724,6 +741,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -757,6 +775,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -865,6 +884,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -906,6 +926,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -961,6 +982,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -994,6 +1016,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -1028,6 +1051,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -1061,6 +1085,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -1094,6 +1119,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -1166,6 +1192,7 @@ mod arg_tests {
             contacts_path: None,
             show_progress: true,
             use_message_times: false,
+            show_read_receipts: true,
         };
 
         assert_eq!(actual, expected);
@@ -1248,6 +1275,31 @@ mod arg_tests {
         let args =
             get_command().get_matches_from(["imessage-exporter", "-d", "--use-message-times"]);
         // `--use-message-times` requires `--format`, which diagnostics forbids.
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_no_read_receipts() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "--no-read-receipts",
+        ]);
+        let actual = Options::from_args(&args).unwrap();
+        assert!(!actual.show_read_receipts);
+    }
+
+    #[test]
+    fn cant_build_option_no_read_receipts_no_export_type() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--no-read-receipts"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_no_read_receipts() {
+        let args =
+            get_command().get_matches_from(["imessage-exporter", "-d", "--no-read-receipts"]);
         assert!(Options::from_args(&args).is_err());
     }
 }

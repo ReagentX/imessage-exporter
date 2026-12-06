@@ -137,6 +137,11 @@ The [releases page](https://github.com/ReagentX/imessage-exporter/releases) prov
         Also set each new attachment file's creation time to its message date
         Creation time is set only on macOS and Windows
 
+--no-read-receipts
+        Omit the "Read by" note from exported messages
+        For received messages: time from receipt to reading on this device
+        For sent messages: time from sending to delivery
+
 -h, --help
         Print help
 -V, --version
