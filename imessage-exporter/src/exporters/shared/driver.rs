@@ -35,6 +35,10 @@ pub struct ExportState {
     pub files: HashMap<String, BufWriter<File>>,
     /// Cache each chat's resolved filename by chat rowid
     pub route: HashMap<i32, String>,
+    /// First-seen filename for each lowercased key.
+    ///
+    /// Case-insensitive filesystems map these names to one file, so they need one writer.
+    canonical: HashMap<String, String>,
     /// Destination for messages that don't have a conversation route. Held in
     /// an [`Option`] so [`ExportState::finish`] can drop the writer before the
     /// file is stamped.
@@ -69,6 +73,7 @@ impl ExportState {
         Ok(Self {
             files: HashMap::new(),
             route: HashMap::new(),
+            canonical: HashMap::new(),
             orphaned: Some(BufWriter::with_capacity(FILE_BUFFER_CAPACITY, file)),
             orphaned_path,
             pb: ExportProgress::new(pb_enabled),
@@ -209,6 +214,11 @@ where
                 Some(name) => name.clone(),
                 None => {
                     let name = config.filename(chatroom);
+                    let name = state
+                        .canonical
+                        .entry(name.to_lowercase())
+                        .or_insert(name)
+                        .clone();
                     state.route.insert(chatroom_rowid, name.clone());
                     name
                 }
@@ -375,17 +385,19 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::metadata,
+        collections::BTreeSet,
+        fs::{metadata, read_dir, read_to_string},
+        io::Write,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use imessage_database::tables::messages::Message;
+    use imessage_database::tables::{chat::Chat, messages::Message};
 
     use crate::{
         Config, HTML, Options, TXT,
-        app::{export_type::ExportType, runtime::ORPHANED},
-        exporters::shared::driver::run_export,
+        app::{contacts::Name, export_type::ExportType, runtime::ORPHANED},
+        exporters::shared::driver::{MessageWriter, get_or_create_file_for, run_export},
     };
 
     /// Whole Unix seconds, so no assertion can trip over a filesystem that
@@ -521,5 +533,93 @@ mod tests {
             seconds(metadata.modified().unwrap()) >= before,
             "an empty file must keep its real timestamps"
         );
+    }
+
+    fn add_case_colliding_chats(config: &mut Config) {
+        for (rowid, name) in [(1, "Apple"), (2, "apple")] {
+            config.chatrooms.insert(
+                rowid,
+                Chat {
+                    rowid,
+                    chat_identifier: name.to_string(),
+                    service_name: Some("SMS".to_string()),
+                    display_name: None,
+                    is_filtered: None,
+                    is_blackholed: None,
+                    is_pending_review: None,
+                },
+            );
+            config.real_chatrooms.insert(rowid, rowid);
+            config
+                .chatroom_participants
+                .insert(rowid, BTreeSet::from([rowid]));
+            config.real_participants.insert(rowid, rowid);
+            config.participants.insert(rowid, Name::fake_name(name));
+        }
+    }
+
+    fn message_in(chat_id: i32, date: i64) -> Message {
+        Message {
+            chat_id: Some(chat_id),
+            date,
+            ..Config::fake_message()
+        }
+    }
+
+    #[test]
+    fn can_share_one_writer_for_case_colliding_filenames() {
+        let mut options = Options::fake_options(ExportType::Txt);
+        options.use_message_times = true;
+        let mut config = Config::fake_app(options);
+        add_case_colliding_chats(&mut config);
+        assert_eq!(
+            config.filename(&config.chatrooms[&1]).to_lowercase(),
+            config.filename(&config.chatrooms[&2]).to_lowercase(),
+            "fixture must produce filenames that differ only by case"
+        );
+
+        let mut exporter = TXT::new(&config).unwrap();
+        get_or_create_file_for(&mut exporter, &message_in(1, 0)).unwrap();
+        get_or_create_file_for(&mut exporter, &message_in(2, 1_000_000_000)).unwrap();
+
+        let state = exporter.state();
+        assert_eq!(state.route[&1], "Apple.txt", "first-seen spelling wins");
+        assert_eq!(state.route[&2], "Apple.txt");
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.spans.len(), 1, "one span covers both chats");
+    }
+
+    #[test]
+    fn can_write_one_well_formed_html_file_for_case_colliding_filenames() {
+        let mut config = Config::fake_app(Options::fake_options(ExportType::Html));
+        add_case_colliding_chats(&mut config);
+
+        let mut exporter = HTML::new(&config).unwrap();
+        for (chat_id, marker) in [(1, "<p>first</p>"), (2, "<p>second</p>")] {
+            get_or_create_file_for(&mut exporter, &message_in(chat_id, 0))
+                .unwrap()
+                .write_all(marker.as_bytes())
+                .unwrap();
+        }
+        run_export(&mut exporter).unwrap();
+
+        // Check the directory as well as the contents: with separate writers
+        // on a case-sensitive filesystem, we would create two chat files.
+        let orphaned = format!("{ORPHANED}.html");
+        let chat_files: Vec<String> = read_dir(&config.options.export_path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| *name != orphaned)
+            .collect();
+        assert_eq!(chat_files, ["Apple.html"]);
+
+        let html = read_to_string(config.options.export_path.join("Apple.html")).unwrap();
+        assert_eq!(html.matches("<html>").count(), 1, "{html}");
+        assert_eq!(html.matches("</body></html>").count(), 1, "{html}");
+        assert!(html.starts_with("<html>"), "{html}");
+        assert!(html.ends_with("</body></html>"), "{html}");
+        let first = html.find("<p>first</p>").expect("first chat written");
+        let second = html.find("<p>second</p>").expect("second chat written");
+        assert!(first < second, "messages stay in database order");
     }
 }
