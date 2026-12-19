@@ -438,6 +438,38 @@ impl ChatToHandle {
         Ok(last_activity)
     }
 
+    /// Return the number of messages joined to each chat row ID.
+    ///
+    /// We count rows in `chat_message_join`, so a message that belongs to
+    /// more than one chat counts once in each. We omit chats without messages
+    /// from the result.
+    ///
+    /// # Example:
+    ///
+    /// ```no_run
+    /// use imessage_database::util::dirs::default_db_path;
+    /// use imessage_database::tables::table::get_connection;
+    /// use imessage_database::tables::chat_handle::ChatToHandle;
+    ///
+    /// let db_path = default_db_path().unwrap();
+    /// let conn = get_connection(&db_path).unwrap();
+    /// let message_counts = ChatToHandle::get_message_counts(&conn);
+    /// ```
+    pub fn get_message_counts(db: &Connection) -> Result<HashMap<i32, i64>, TableError> {
+        let mut statement = db.prepare(&format!(
+            "SELECT chat_id, COUNT(*) FROM {CHAT_MESSAGE_JOIN} GROUP BY chat_id"
+        ))?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?)))?;
+
+        let mut message_counts = HashMap::new();
+        for row in rows {
+            let (chat_id, count) = row?;
+            message_counts.insert(chat_id, count);
+        }
+        Ok(message_counts)
+    }
+
     /// Choose one chat row to represent each deduplicated conversation.
     ///
     /// Account for different `display_name` values within a group:
@@ -895,6 +927,34 @@ mod tests {
 
         assert_eq!(activity[&1], 30);
         assert_eq!(activity[&2], 20);
+    }
+
+    #[test]
+    fn message_counts_group_by_chat() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (2, 3), (3, 2);",
+        )
+        .unwrap();
+
+        let counts = ChatToHandle::get_message_counts(&db).unwrap();
+
+        assert_eq!(counts.len(), 3);
+        assert_eq!(counts[&1], 2);
+        assert_eq!(counts[&2], 1);
+        assert_eq!(counts[&3], 1);
+    }
+
+    #[test]
+    fn message_counts_omit_chats_without_messages() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);")
+            .unwrap();
+
+        let counts = ChatToHandle::get_message_counts(&db).unwrap();
+
+        assert!(counts.is_empty());
     }
 
     // MARK: Display names

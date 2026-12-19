@@ -1,3 +1,4 @@
+pub mod chat_report;
 pub mod compatibility;
 pub mod contacts;
 pub mod data_source;

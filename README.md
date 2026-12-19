@@ -8,6 +8,7 @@ This free and open-source software can:
 - Preserve multimedia content (images, videos, audio) from conversations
 - Facilitate easy migration of message history between devices and platforms
 - Run diagnostics on the iMessage database
+- List every conversation with its message count and last message date
 - Give you full ownership and control over your communication history
 - Support compliance with data retention policies or legal requirements
 - Run on macOS, Linux, and Windows

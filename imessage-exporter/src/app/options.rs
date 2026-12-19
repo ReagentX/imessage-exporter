@@ -19,6 +19,7 @@ use imessage_database::{
 };
 
 use crate::app::{
+    chat_report::{ChatReport, ReportFormat, SUPPORTED_REPORT_FORMATS, parse_cutoff},
     compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
     error::RuntimeError,
     export_type::ExportType,
@@ -49,6 +50,9 @@ pub const OPTION_CUSTOM_CONTACTS_DB_PATH: &str = "contacts-path";
 pub const OPTION_NO_PROGRESS: &str = "no-progress";
 pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
 pub const OPTION_NO_READ_RECEIPTS: &str = "no-read-receipts";
+pub const OPTION_CHAT_REPORT: &str = "chat-report";
+pub const OPTION_LAST_MESSAGE_BEFORE: &str = "last-message-before";
+pub const OPTION_REPORT_PATH: &str = "report-path";
 
 // Other CLI Text
 pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
@@ -101,6 +105,8 @@ pub struct Options {
     pub use_message_times: bool,
     /// Whether to include the "Read by" note in exported messages.
     pub show_read_receipts: bool,
+    /// Per-chat activity report to print instead of exporting.
+    pub chat_report: Option<ChatReport>,
 }
 
 // Redact the cleartext backup password from debug output.
@@ -130,6 +136,7 @@ impl std::fmt::Debug for Options {
             .field("show_progress", &self.show_progress)
             .field("use_message_times", &self.use_message_times)
             .field("show_read_receipts", &self.show_read_receipts)
+            .field("chat_report", &self.chat_report)
             .finish()
     }
 }
@@ -156,6 +163,9 @@ impl Options {
         let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
         let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
         let show_read_receipts = !args.get_flag(OPTION_NO_READ_RECEIPTS);
+        let chat_report_format: Option<&String> = args.get_one(OPTION_CHAT_REPORT);
+        let last_message_before: Option<&String> = args.get_one(OPTION_LAST_MESSAGE_BEFORE);
+        let report_path: Option<&String> = args.get_one(OPTION_REPORT_PATH);
 
         // Build the export type
         let export_type: Option<ExportType> = match export_file_type {
@@ -191,10 +201,32 @@ impl Options {
             }
         }
 
-        // Absent both of these, there is no work to do: bail before any data source is opened
-        if !diagnostic && export_type.is_none() {
+        // Anything in here requires `--chat-report`
+        if chat_report_format.is_none() {
+            let report_deps = [
+                (last_message_before.is_some(), OPTION_LAST_MESSAGE_BEFORE),
+                (report_path.is_some(), OPTION_REPORT_PATH),
+            ];
+            for (set, opt) in report_deps {
+                if set {
+                    return Err(RuntimeError::InvalidOptions(format!(
+                        "Option --{opt} is enabled, which requires --{OPTION_CHAT_REPORT}"
+                    )));
+                }
+            }
+        }
+
+        // Absent all of these, there is no work to do: bail before any data source is opened
+        if !diagnostic && export_type.is_none() && chat_report_format.is_none() {
             return Err(RuntimeError::InvalidOptions(format!(
-                "Neither --{OPTION_EXPORT_TYPE} nor --{OPTION_DIAGNOSTIC} was set; nothing to do! Use --help to see usage."
+                "None of --{OPTION_EXPORT_TYPE}, --{OPTION_DIAGNOSTIC}, or --{OPTION_CHAT_REPORT} was set; nothing to do! Use --help to see usage."
+            )));
+        }
+
+        // A chat report is its own run: it cannot be combined with an export
+        if chat_report_format.is_some() && export_file_type.is_some() {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "--{OPTION_CHAT_REPORT} is enabled; --{OPTION_EXPORT_TYPE} is disallowed"
             )));
         }
 
@@ -212,6 +244,7 @@ impl Options {
             (!show_progress, OPTION_NO_PROGRESS),
             (use_message_times, OPTION_USE_MESSAGE_TIMES),
             (!show_read_receipts, OPTION_NO_READ_RECEIPTS),
+            (chat_report_format.is_some(), OPTION_CHAT_REPORT),
         ];
         for (set, opt) in diag_conflicts {
             if diagnostic && set {
@@ -244,6 +277,33 @@ impl Options {
         {
             return Err(RuntimeError::InvalidOptions(format!("{why}")));
         }
+
+        // Build the chat report settings
+        let chat_report = match chat_report_format {
+            Some(format_str) => {
+                let format = ReportFormat::from_cli(format_str).ok_or(RuntimeError::InvalidOptions(format!(
+                    "{format_str} is not a valid report format! Must be one of <{SUPPORTED_REPORT_FORMATS}>"
+                )))?;
+                let last_message_before = last_message_before
+                    .map(|date| parse_cutoff(date, &timezone))
+                    .transpose()?;
+                let path = report_path.map(PathBuf::from);
+                if let Some(path) = &path
+                    && path.exists()
+                {
+                    return Err(RuntimeError::InvalidOptions(format!(
+                        "Supplied --{OPTION_REPORT_PATH} `{}` already exists!",
+                        path.display()
+                    )));
+                }
+                Some(ChatReport {
+                    format,
+                    last_message_before,
+                    path,
+                })
+            }
+            None => None,
+        };
 
         // We have to allocate a PathBuf here because it can be created from data owned by this function in the default state
         let db_path = match user_path {
@@ -349,6 +409,7 @@ impl Options {
             show_progress,
             use_message_times,
             show_read_receipts,
+            chat_report,
         })
     }
 
@@ -574,6 +635,27 @@ fn get_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .display_order(18),
         )
+        .arg(
+            Arg::new(OPTION_CHAT_REPORT)
+                .long(OPTION_CHAT_REPORT)
+                .help(format!("Print a report of every chat and exit\nEach row lists the chat identifier, display name, service, participant handles,\nmessage count, and the date of the last message\nWrites to stdout unless --{OPTION_REPORT_PATH} is set\nConflicts with --{OPTION_EXPORT_TYPE} and --{OPTION_DIAGNOSTIC}\n"))
+                .display_order(19)
+                .value_name(SUPPORTED_REPORT_FORMATS),
+        )
+        .arg(
+            Arg::new(OPTION_LAST_MESSAGE_BEFORE)
+                .long(OPTION_LAST_MESSAGE_BEFORE)
+                .help(format!("Only report chats whose last message was sent before this date\nChats with no messages are also included\nRequires --{OPTION_CHAT_REPORT}\n"))
+                .display_order(20)
+                .value_name("YYYY-MM-DD"),
+        )
+        .arg(
+            Arg::new(OPTION_REPORT_PATH)
+                .long(OPTION_REPORT_PATH)
+                .help(format!("Write the chat report to this file instead of stdout\nThe file must not already exist\nRequires --{OPTION_CHAT_REPORT}\n"))
+                .display_order(21)
+                .value_name("path/to/report"),
+        )
 }
 
 #[cfg(test)]
@@ -611,6 +693,7 @@ impl Options {
             show_progress: false,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         }
     }
 }
@@ -622,11 +705,14 @@ pub fn from_command_line() -> ArgMatches {
 
 #[cfg(test)]
 mod arg_tests {
+    use std::fs;
+
     use imessage_database::util::{
         dirs::default_db_path, platform::Platform, query_context::QueryContext,
     };
 
     use crate::app::{
+        chat_report::{ChatReport, ReportFormat, parse_cutoff},
         compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
         export_type::ExportType,
         options::{Options, get_command, validate_path},
@@ -663,6 +749,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -742,6 +829,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -776,6 +864,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -885,6 +974,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -927,6 +1017,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -983,6 +1074,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1017,6 +1109,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1052,6 +1145,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1086,6 +1180,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1120,6 +1215,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1193,6 +1289,7 @@ mod arg_tests {
             show_progress: true,
             use_message_times: false,
             show_read_receipts: true,
+            chat_report: None,
         };
 
         assert_eq!(actual, expected);
@@ -1300,6 +1397,134 @@ mod arg_tests {
     fn cant_build_option_diagnostic_flag_with_no_read_receipts() {
         let args =
             get_command().get_matches_from(["imessage-exporter", "-d", "--no-read-receipts"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_chat_report() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--chat-report", "CSV"]);
+        let actual = Options::from_args(&args).unwrap();
+
+        let expected = ChatReport {
+            format: ReportFormat::Csv,
+            last_message_before: None,
+            path: None,
+        };
+        assert_eq!(actual.chat_report, Some(expected));
+        assert!(actual.export_type.is_none());
+        assert!(!actual.diagnostic);
+    }
+
+    #[test]
+    fn can_build_option_chat_report_with_date_and_path() {
+        let dir = unique_test_dir("chat-report-path");
+        let path = dir.join("chats.json");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "--chat-report",
+            "json",
+            "--last-message-before",
+            "2023-03-01",
+            "--report-path",
+            &path_str,
+        ]);
+        let actual = Options::from_args(&args).unwrap();
+        let report = actual.chat_report.unwrap();
+
+        assert_eq!(report.format, ReportFormat::Json);
+        assert_eq!(
+            report.last_message_before,
+            Some(parse_cutoff("2023-03-01", &Zone::Local).unwrap())
+        );
+        assert_eq!(report.path, Some(path));
+    }
+
+    #[test]
+    fn cant_build_option_chat_report_invalid_format() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--chat-report", "xml"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_chat_report_invalid_date() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "--chat-report",
+            "csv",
+            "--last-message-before",
+            "2023-13-01",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_chat_report_existing_path() {
+        let dir = unique_test_dir("chat-report-existing");
+        let path = dir.join("chats.csv");
+        fs::File::create(&path).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "--chat-report",
+            "csv",
+            "--report-path",
+            &path_str,
+        ]);
+        let error = Options::from_args(&args).unwrap_err().to_string();
+
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn cant_build_option_chat_report_with_export_type() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "--chat-report",
+            "csv",
+            "-f",
+            "txt",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_chat_report() {
+        let args =
+            get_command().get_matches_from(["imessage-exporter", "-d", "--chat-report", "csv"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_chat_report_with_export_option() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "--chat-report",
+            "csv",
+            "-s",
+            "2020-01-01",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_last_message_before_no_chat_report() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "--last-message-before",
+            "2023-03-01",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_report_path_no_chat_report() {
+        let args =
+            get_command().get_matches_from(["imessage-exporter", "--report-path", "chats.csv"]);
         assert!(Options::from_args(&args).is_err());
     }
 }

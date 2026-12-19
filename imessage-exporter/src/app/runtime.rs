@@ -30,7 +30,7 @@ use imessage_database::{
 use crate::{
     HTML, TXT,
     app::{
-        compatibility::attachment_manager::AttachmentManagerMode, contacts::Name,
+        chat_report, compatibility::attachment_manager::AttachmentManagerMode, contacts::Name,
         data_source::DataSource, error::RuntimeError, export_type::ExportType, options::Options,
         sanitizers::sanitize_filename,
     },
@@ -651,8 +651,13 @@ impl Config {
     }
 
     // MARK: Startup
-    /// Run diagnostics or export data, depending on the selected options.
+    /// Run diagnostics, a chat report, or an export, depending on the selected options.
     pub fn start(&self) -> Result<(), RuntimeError> {
+        // The report goes to stdout, so skip the trailing status line
+        if let Some(report) = &self.options.chat_report {
+            return chat_report::run(self.data_source.db(), report, &self.options.timezone);
+        }
+
         if self.options.diagnostic {
             self.run_diagnostic()?;
         } else if let Some(export_type) = &self.options.export_type {
