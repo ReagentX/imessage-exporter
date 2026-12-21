@@ -30,7 +30,7 @@ Documentation for the library is located [here](imessage-database/README.md).
 
 ### Supported Features
 
-Support for every iMessage feature as of macOS Golden Gate 27.3 (26C62) and iOS 27.3 (24C69):
+Support for every iMessage feature as of macOS Golden Gate 27.3.1 (26C91) and iOS 27.3.1 (24C101):
 
 - iMessage, RCS, SMS, and MMS
 - Multi-part messages
