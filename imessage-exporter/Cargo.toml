@@ -10,9 +10,9 @@ version = "0.0.0"
 
 [dependencies]
 askama = "=0.16.1"
-clap = { version = "=4.6.7", features = ["cargo"] }
+clap = { version = "=4.6.10", features = ["cargo"] }
 fdlimit = "=0.3.0"
 fs2 = "=0.4.3"
 imessage-database = { path = "../imessage-database" }
-rpassword = "=7.5.4"
+rpassword = "=8.0.0"
 crabapple = { version = "=0.4.8" }
