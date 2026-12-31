@@ -381,6 +381,7 @@ fn can_format_html_audio_message_kept() {
     message.date = SAMPLE_DATE;
     message.is_from_me = true;
     message.item_type = 5;
+    message.message_action_type = Some(0);
 
     let mut actual = String::new();
     exporter.format_announcement(&message, &mut actual);
@@ -397,9 +398,10 @@ fn can_format_html_other_kept_messages() {
     let exporter = HTML::new(&config).unwrap();
 
     for (code, wording) in [
-        (1, "kept a video message."),
-        (2, "kept a message."),
-        (3, "kept a message."),
+        (None, "kept a message."),
+        (Some(1), "kept a video message."),
+        (Some(2), "kept a message."),
+        (Some(3), "kept a message."),
     ] {
         let mut message = Config::fake_message();
         message.date = SAMPLE_DATE;
@@ -413,7 +415,7 @@ fn can_format_html_other_kept_messages() {
             "\n<div class=\"announcement\">\n    <p><span class=\"timestamp\">May 17, 2022  5:29:42 PM</span> You {wording}</p>\n</div>\n"
         );
 
-        assert_eq!(actual, expected, "{code}");
+        assert_eq!(actual, expected, "{code:?}");
     }
 }
 

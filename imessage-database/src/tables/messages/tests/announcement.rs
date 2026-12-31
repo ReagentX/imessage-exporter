@@ -286,12 +286,15 @@ mod announcement_tests {
     #[test]
     fn test_announcement_kept_message_kinds() {
         for (code, kind) in [
-            (0, KeptMessage::Audio),
-            (1, KeptMessage::Video),
-            (2, KeptMessage::App),
-            (3, KeptMessage::Unknown(3)),
-            (-1, KeptMessage::Unknown(-1)),
+            (None, KeptMessage::Unspecified),
+            (Some(0), KeptMessage::Audio),
+            (Some(1), KeptMessage::Video),
+            (Some(2), KeptMessage::App),
+            (Some(3), KeptMessage::Unknown(3)),
+            (Some(-1), KeptMessage::Unknown(-1)),
         ] {
+            assert_eq!(KeptMessage::from_code(code), kind, "{code:?}");
+
             let mut msg = Message::blank();
             msg.item_type = 5;
             msg.message_action_type = code;
@@ -299,7 +302,7 @@ mod announcement_tests {
             assert_eq!(
                 msg.get_announcement(),
                 Some(Announcement::MessageKept(kind)),
-                "{code}"
+                "{code:?}"
             );
         }
     }

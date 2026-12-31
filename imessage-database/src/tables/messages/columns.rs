@@ -345,7 +345,7 @@ impl Message {
             share_direction: nullable(row, columns.share_direction),
             group_title: nullable(row, columns.group_title),
             group_action_type: defaulted(row, columns.group_action_type),
-            message_action_type: defaulted(row, columns.message_action_type),
+            message_action_type: nullable(row, columns.message_action_type),
             error: defaulted(row, columns.error),
             associated_message_guid: nullable(row, columns.associated_message_guid),
             associated_message_type: nullable(row, columns.associated_message_type),
@@ -410,7 +410,7 @@ mod tests {
                 share_direction: row.get("share_direction").unwrap_or(None),
                 group_title: row.get("group_title").unwrap_or(None),
                 group_action_type: row.get("group_action_type").unwrap_or(0),
-                message_action_type: row.get("message_action_type").unwrap_or(0),
+                message_action_type: row.get("message_action_type").unwrap_or(None),
                 error: row.get("error").unwrap_or(0),
                 associated_message_guid: row.get("associated_message_guid").unwrap_or(None),
                 associated_message_type: row.get("associated_message_type").unwrap_or(None),
@@ -845,9 +845,35 @@ mod tests {
         assert_eq!(first.date_edited, 0);
         assert_eq!(first.filter_action, None);
         assert_eq!(first.item_type, 0);
-        assert_eq!(first.message_action_type, 0);
+        assert_eq!(first.message_action_type, None);
         assert_eq!(first.error, 0);
         assert!(!first.is_read);
+    }
+
+    #[test]
+    fn null_message_action_type_is_not_zero() {
+        let db = scrambled_db();
+        db.execute_batch(
+            "
+            ALTER TABLE message ADD COLUMN message_action_type INTEGER;
+            UPDATE message SET message_action_type = 0 WHERE ROWID = 1;
+            ",
+        )
+        .unwrap();
+
+        let mut stmt = prepared(&db);
+        let messages: Vec<Message> = Message::rows(&mut stmt, [])
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let codes: Vec<_> = messages
+            .iter()
+            .map(|message| (message.rowid, message.message_action_type))
+            .collect();
+        assert_eq!(codes, [(1, Some(0)), (2, None)]);
+
+        let capabilities = Capabilities::determine(&db).unwrap();
+        assert_paths_agree(&db, &message_query(&capabilities, None));
     }
 
     #[test]

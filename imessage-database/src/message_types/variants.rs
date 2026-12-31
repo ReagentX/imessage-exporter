@@ -168,27 +168,39 @@ pub enum UnknownEvent {
 }
 
 /// Kind of message kept (`item_type` 5), from `message_action_type`.
+///
+/// Values `0` and `1` can also be stored for other kinds, as checked in
+/// Messages on macOS 27.3.1 (26C91).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeptMessage {
-    /// Value `0`: an audio message.
+    /// Value `0`: an audio message, or a kind that was never recorded.
+    /// Messages stores `0` for a kept message synced from iCloud whose record
+    /// lacks the kind; the row does not distinguish the two.
     Audio,
-    /// Value `1`: a video message.
+    /// Value `1`: a video message, or an iMessage app message. Messages sends
+    /// `1` to other devices for every kind except audio.
     Video,
     /// Value `2`: a message from the iMessage app identified by `balloon_bundle_id`.
     App,
-    /// Unrecognized raw code.
+    /// No recorded value:
+    /// [`Message::message_action_type`](crate::tables::messages::Message::message_action_type)
+    /// is `None`.
+    Unspecified,
+    /// Recorded raw code that we do not recognize.
     Unknown(i32),
 }
 
 impl KeptMessage {
-    /// Convert a raw `message_action_type` code.
+    /// Convert a raw `message_action_type` code, mapping a missing value to
+    /// [`Unspecified`](Self::Unspecified).
     #[must_use]
-    pub fn from_code(code: i32) -> Self {
+    pub fn from_code(code: Option<i32>) -> Self {
         match code {
-            0 => Self::Audio,
-            1 => Self::Video,
-            2 => Self::App,
-            other => Self::Unknown(other),
+            Some(0) => Self::Audio,
+            Some(1) => Self::Video,
+            Some(2) => Self::App,
+            Some(other) => Self::Unknown(other),
+            None => Self::Unspecified,
         }
     }
 }
