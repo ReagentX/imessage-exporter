@@ -352,11 +352,7 @@ fn can_format_txt_translated_message() {
     let mut options = Options::fake_options(ExportType::Txt);
     options.attachment_manager.mode = AttachmentManagerMode::Clone;
 
-    let mut config = Config::fake_app(options);
-    config
-        .translated_messages
-        .insert("56FE94B9-2345-4A3C-A57F-949BDDDDF9FF".to_string());
-
+    let config = Config::fake_app(options);
     let exporter = TXT::new(&config).unwrap();
 
     let parsed = Message::from_guid(
@@ -370,6 +366,7 @@ fn can_format_txt_translated_message() {
         rowid: parsed.rowid,
         text: parsed.text,
         components: parsed.components,
+        has_translation: true,
         ..Config::fake_message()
     };
 

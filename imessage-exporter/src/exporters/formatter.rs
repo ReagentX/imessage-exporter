@@ -243,8 +243,8 @@ pub(crate) trait PartBodyBuilder {
     /// escaping (if any) is required. Used by the dispatch on the fallback
     /// and translation paths before handing strings to the variant constructors.
     fn body_escape(&self, text: &str) -> String;
-    /// Surface the runtime [`Config`] so the dispatch can consult the translation
-    /// set and open a DB connection without taking config as a free parameter.
+    /// Surface the runtime [`Config`] so the dispatch can read a translation
+    /// from the database without taking config as a free parameter.
     fn config(&self) -> &Config;
 }
 
