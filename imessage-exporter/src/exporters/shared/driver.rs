@@ -784,6 +784,83 @@ Call me
         assert_eq!(read_chat(&config, ORDINARY), expected);
     }
 
+    /// Three unknown events, each with nothing else on the row, then with only
+    /// a subject, only text, and only an attachment.
+    #[test]
+    fn unknown_events_with_content_export_as_messages() {
+        let events = [
+            ("item_type = 9", "Unknown event (item_type 9)."),
+            (
+                "item_type = 3, group_action_type = 8",
+                "Unknown group event (item_type 3, group_action_type 8).",
+            ),
+            (
+                "item_type = 4, share_status = 2",
+                "Unknown location sharing event (share_status 2, share_direction 0).",
+            ),
+        ];
+        let contents = [
+            ("text = NULL", None),
+            ("text = NULL, subject = 'A subject'", Some("A subject")),
+            ("text = 'Some text'", Some("Some text")),
+            ("text = '\u{FFFC}'", Some("/photos/photo.jpg")),
+        ];
+        let insert = |db: &Connection| {
+            db.execute_batch(
+                "INSERT INTO attachment (ROWID, guid, original_guid, filename, mime_type)
+                 VALUES (100, 'photo', 'photo', '/photos/photo.jpg', 'image/jpeg');",
+            )
+            .unwrap();
+            let mut rowid = 0;
+            for (event, _) in events {
+                for (content, _) in contents {
+                    rowid += 1;
+                    insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                    db.execute_batch(&format!(
+                        "UPDATE message SET {event}, {content} WHERE ROWID = {rowid};"
+                    ))
+                    .unwrap();
+                }
+                db.execute(
+                    "INSERT INTO message_attachment_join (message_id, attachment_id)
+                     VALUES (?1, 100)",
+                    [rowid],
+                )
+                .unwrap();
+            }
+        };
+
+        let mut expected = String::new();
+        let mut minute = 29;
+        for (_, announcement) in events {
+            for (_, content) in contents {
+                minute += 1;
+                expected.push_str(&format!("May 17, 2022  5:{minute}:42 PM"));
+                expected.push_str(&match content {
+                    None => format!(" {announcement}\n\n"),
+                    Some(content) => format!("\nJane Doe\n{content}\n\n"),
+                });
+            }
+        }
+        let config = export_transcript(ExportType::Txt, insert);
+        assert_eq!(read_chat(&config, ORDINARY), expected);
+
+        let config = export_transcript(ExportType::Html, insert);
+        let actual = read_chat(&config, ORDINARY);
+        for (_, announcement) in events {
+            assert_eq!(actual.matches(announcement).count(), 1, "{announcement}");
+        }
+        for (content, count) in [
+            ("<div class=\"announcement\">", 3),
+            ("<div class=\"message\">", 9),
+            ("<span class=\"subject\">A subject</span>", 3),
+            ("<span class=\"bubble\">Some text</span>", 3),
+            ("<img src=\"/photos/photo.jpg\"", 3),
+        ] {
+            assert_eq!(actual.matches(content).count(), count, "{content}");
+        }
+    }
+
     #[test]
     fn introduces_a_transcript_before_a_first_announcement() {
         let insert = |db: &Connection| {

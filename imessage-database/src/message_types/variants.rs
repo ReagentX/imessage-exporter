@@ -140,7 +140,9 @@ pub enum Announcement<'a> {
     /// End of an Emergency SOS transcript sharing session (`item_type` 7),
     /// without a payload. The sender is the participant who was sharing.
     TranscriptSharingStopped,
-    /// Event row with no text displayed in Messages.
+    /// Event row with no text displayed in Messages and no content of its own:
+    /// no subject and no body. A row with either is not an announcement,
+    /// whatever its codes.
     UnknownEvent(UnknownEvent),
 }
 

@@ -1375,6 +1375,13 @@ impl Message {
     /// A [fully unsent](Self::is_fully_unsent) message is an announcement only
     /// if its [`subject`](Self::subject) is absent or empty: Messages still
     /// displays the subject after every part is unsent.
+    ///
+    /// An event that we do not recognize is an [`Announcement::UnknownEvent`]
+    /// only if the row has nothing else to display: no subject and no body
+    /// [`components`](Self::components). Otherwise, return `None`: the codes can
+    /// belong to a new kind of message, and an announcement would replace its
+    /// content. Attachments do not count by themselves, because they are
+    /// displayed through the components that refer to them.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
@@ -1407,7 +1414,9 @@ impl Message {
             0..=6 => return None,
             other => UnknownEvent::ItemType(other),
         };
-        Some(Announcement::UnknownEvent(unknown))
+        let is_empty =
+            self.subject.as_deref().is_none_or(str::is_empty) && self.components.is_empty();
+        is_empty.then_some(Announcement::UnknownEvent(unknown))
     }
 
     /// Parse the message service.

@@ -385,6 +385,57 @@ mod announcement_tests {
         }
     }
 
+    /// Message with the given codes, body `text`, and `subject`.
+    fn event(codes: (i32, i32, i32), text: Option<&str>, subject: Option<&str>) -> Message {
+        let mut msg = Message::blank();
+        (msg.item_type, msg.group_action_type, msg.share_status) = codes;
+        msg.other_handle = Some(7);
+        msg.text = text.map(Into::into);
+        msg.subject = subject.map(Into::into);
+        msg.parse_body(None, None, false);
+        msg
+    }
+
+    #[test]
+    fn test_announcement_unknown_event_requires_an_empty_row() {
+        for codes in [(9, 0, 0), (1, 2, 0), (3, 8, 0), (4, 0, 2)] {
+            for (text, subject, is_empty) in [
+                (None, None, true),
+                (Some(""), Some(""), true),
+                (Some("Text"), None, false),
+                (None, Some("Subject"), false),
+            ] {
+                let mut msg = event(codes, text, subject);
+                assert_eq!(
+                    matches!(msg.get_announcement(), Some(Announcement::UnknownEvent(_))),
+                    is_empty,
+                    "{codes:?}, {text:?}, {subject:?}"
+                );
+                assert_eq!(msg.is_announcement(), is_empty);
+
+                // Without a body to refer to it, an attachment is not displayed.
+                msg.num_attachments = 1;
+                assert_eq!(msg.is_announcement(), is_empty, "{codes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_announcement_recognized_event_ignores_content() {
+        for codes in [
+            (1, 0, 0),
+            (2, 0, 0),
+            (3, 1, 0),
+            (5, 0, 0),
+            (7, 0, 0),
+            (8, 0, 0),
+        ] {
+            let mut msg = event(codes, Some("Text"), Some("Subject"));
+            msg.num_attachments = 1;
+            assert!(msg.is_announcement(), "{codes:?}");
+        }
+    }
+
     #[test]
     fn test_announcement_mapped_location_and_shareplay_are_not_events() {
         let mut location = Message::blank();
