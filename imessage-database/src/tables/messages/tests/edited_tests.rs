@@ -468,6 +468,37 @@ mod summary_tests {
     }
 
     #[test]
+    fn empty_text_does_not_prevent_legacy_recovery() {
+        // Without a valid header, only the legacy parser can read the body.
+        let mut damaged = fs::read("test_data/typedstream/AttributedBodyTextOnly").unwrap();
+        damaged[0] = 0;
+
+        for (date_edited, unsent) in [(0, &[0][..]), (0, &[]), (1, &[0])] {
+            let summary = to_bytes(summary(2, unsent));
+            for row_text in [None, Some("")] {
+                for (body, recovered) in [(&damaged[..], Some("Noter test")), (&[0, 1, 2], None)] {
+                    let mut msg = Message::blank();
+                    msg.date_edited = date_edited;
+                    msg.text = row_text.map(Into::into);
+                    msg.parse_body(Some(body), Some(&summary), false);
+
+                    assert_eq!(msg.text.as_deref(), recovered.or(row_text));
+                    let expected = match recovered {
+                        Some(text) => vec![BubbleComponent::Run(vec![AttributedRange::text(
+                            0,
+                            text.len(),
+                            vec![TextEffect::Default],
+                        )])],
+                        None if unsent.is_empty() => vec![],
+                        None => vec![BubbleComponent::Retracted],
+                    };
+                    assert_eq!(msg.components, expected, "{date_edited}, {unsent:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fully_unsent_with_subject_keeps_one_component_per_part() {
         let summary = to_bytes(summary(2, &[0, 1]));
         let blank = fs::read("test_data/typedstream/Blank").unwrap();

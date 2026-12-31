@@ -626,6 +626,10 @@ impl Message {
         let mut lacks_content = false;
 
         if let Some(body) = attributed_body {
+            // An empty column is not recovered text: with it in place of `None`,
+            // the legacy parser below would never run.
+            let plain_text = || self.text.clone().filter(|text| !text.is_empty());
+
             // Attempt to deserialize the typedstream data
             let mut typedstream = TypedStreamDeserializer::new(body);
             match parse_body_typedstream(typedstream.iter_root().ok(), self.edited_parts.as_ref()) {
@@ -642,7 +646,7 @@ impl Message {
                             .iter()
                             .all(|part| matches!(part, BubbleComponent::Retracted));
                     if lacks_content && text.as_deref().is_none_or(str::is_empty) {
-                        text = self.text.clone().or(text);
+                        text = plain_text().or(text);
                     }
 
                     // Single-link messages can render as URL previews even
@@ -672,7 +676,7 @@ impl Message {
                 }
                 None => {
                     // Typedstream failed entirely; try self.text before legacy parser
-                    text = self.text.clone();
+                    text = plain_text();
                 }
             }
 
