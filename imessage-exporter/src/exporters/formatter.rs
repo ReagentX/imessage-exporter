@@ -102,6 +102,10 @@ pub(crate) trait MessageFormatter<'a> {
     /// the same buffer that [`format_message_into`](Self::format_message_into)
     /// uses, so the per-message hot path doesn't allocate per call.
     fn format_announcement(&self, msg: &Message, out: &mut String);
+    /// Render the introduction displayed before the first item of a shared
+    /// Emergency SOS transcript into `out`. `name` is the unescaped display
+    /// name of the person in the emergency.
+    fn format_transcript_introduction(&self, name: &str, out: &mut String);
     /// Format a FaceTime or SharePlay row ([`Message::is_shareplay`]). Use
     /// SharePlay only when [`conversation_av_mode`](Message::conversation_av_mode) is
     /// [`AVLess`](imessage_database::tables::messages::models::ConversationAVMode::AVLess),

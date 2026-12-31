@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use askama::Template;
 
 use imessage_database::{
@@ -318,7 +320,7 @@ pub(super) struct MessageVM<'a> {
     pub date: String,
     pub read_after: String,
     pub reply_anchor: Option<ReplyAnchorKind>,
-    pub sender: &'a str,
+    pub sender: Cow<'a, str>,
     pub is_deleted: bool,
     pub subject: Option<&'a str>,
     /// FaceTime or SharePlay marker

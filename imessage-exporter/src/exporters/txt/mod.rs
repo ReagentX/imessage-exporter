@@ -16,6 +16,7 @@ use crate::{
             reply::{build_replies, build_tapbacks},
             tapback::resolve_tapback,
             time::{format_timestamp, message_time},
+            transcript::sender_line,
         },
     },
 };
@@ -147,6 +148,11 @@ impl<'a> MessageFormatter<'a> for TXT<'a> {
     fn format_announcement(&self, msg: &Message, out: &mut String) {
         let kind = resolve_announcement(msg, self.config, YOU)
             .map_or(AnnouncementBody::Unknown, AnnouncementBody::from);
+        render_template_into(&AnnouncementVM { kind }, out);
+    }
+
+    fn format_transcript_introduction(&self, name: &str, out: &mut String) {
+        let kind = AnnouncementBody::TranscriptIntroduction { name };
         render_template_into(&AnnouncementVM { kind }, out);
     }
 
@@ -311,11 +317,7 @@ impl<'a> MessageFormatter<'a> for TXT<'a> {
 
         let vm = MessageVM {
             timestamp: self.get_time(message),
-            sender: self.config.who(
-                message.handle_id,
-                message.is_from_me(),
-                &message.destination_caller_id,
-            ),
+            sender: sender_line(message, self.config),
             is_deleted: message.is_deleted(),
             subject: message.subject.as_deref(),
             shareplay: message

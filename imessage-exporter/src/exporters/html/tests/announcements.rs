@@ -440,6 +440,18 @@ fn can_format_html_transcript_sharing_stopped() {
 }
 
 #[test]
+fn can_format_html_transcript_introduction() {
+    let config = config(ExportType::Html);
+    let exporter = HTML::new(&config).unwrap();
+
+    let mut actual = String::new();
+    exporter.format_transcript_introduction("Jane <Doe>", &mut actual);
+    let expected = "\n<div class=\"announcement\">\n    <p>Jane &lt;Doe&gt; has contacted emergency services via satellite and cannot receive calls or text messages at this time. You\u{2019}re receiving this transcript because Jane &lt;Doe&gt; has listed you as an emergency contact.</p>\n    <br>\n    <p>There may be delays due to satellite connection.</p>\n</div>\n";
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn can_format_html_emergency_location_sent() {
     let mut config = config(ExportType::Html);
     with_me(&mut config);

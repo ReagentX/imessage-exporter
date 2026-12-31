@@ -6,7 +6,7 @@ pub use crate::tables::messages::models::{
     attachment_meta::AttachmentMeta, attributed_range::AttributedRange,
     bubble_component::BubbleComponent, conversation_av_mode::ConversationAVMode,
     filter_action::FilterAction, group_action::GroupAction, service::Service,
-    shared_location::SharedLocation,
+    shared_location::SharedLocation, transcript_label::TranscriptLabel,
 };
 
 mod attachment_meta;
@@ -17,3 +17,4 @@ mod filter_action;
 mod group_action;
 mod service;
 mod shared_location;
+mod transcript_label;

@@ -1,6 +1,6 @@
 use std::{
     collections::{
-        HashMap,
+        HashMap, HashSet,
         hash_map::Entry::{Occupied, Vacant},
     },
     fs::File,
@@ -18,7 +18,10 @@ use crate::{
     },
     exporters::{
         formatter::{MessageFormatter, RenderContext},
-        shared::date_span::{DateSpan, Timestamp},
+        shared::{
+            date_span::{DateSpan, Timestamp},
+            transcript::introduction_name,
+        },
     },
 };
 
@@ -39,6 +42,12 @@ pub struct ExportState {
     ///
     /// Case-insensitive filesystems map these names to one file, so they need one writer.
     canonical: HashMap<String, String>,
+    /// Shared emergency transcripts whose introduction is written, as the
+    /// deduplicated chat ID and the chat identifier.
+    ///
+    /// Several chat rows can share one file. Count rows with the same
+    /// identifier as one transcript, and introduce each identifier separately.
+    introduced: HashSet<(i32, String)>,
     /// Destination for messages that don't have a conversation route. Held in
     /// an [`Option`] so [`ExportState::finish`] can drop the writer before the
     /// file is stamped.
@@ -74,6 +83,7 @@ impl ExportState {
             files: HashMap::new(),
             route: HashMap::new(),
             canonical: HashMap::new(),
+            introduced: HashSet::new(),
             orphaned: Some(BufWriter::with_capacity(FILE_BUFFER_CAPACITY, file)),
             orphaned_path,
             pb: ExportProgress::new(pb_enabled),
@@ -187,6 +197,9 @@ pub trait MessageWriter<'a>: MessageFormatter<'a> {
 /// its header) on first sight. Messages without a conversation route to the
 /// shared orphaned writer.
 ///
+/// For the first message of a shared emergency transcript, write the
+/// introduction before returning the writer.
+///
 /// With `use_message_times` set, this also extends the destination file's date
 /// span. Callers invoke it only for rendered messages.
 pub fn get_or_create_file_for<'a, 'b, W>(
@@ -204,8 +217,19 @@ where
         .then(|| message_timestamp(message))
         .flatten();
     match config.conversation(message) {
-        Some((chatroom, _)) => {
+        Some((chatroom, conversation_id)) => {
             let chatroom_rowid = chatroom.rowid;
+            let needs_introduction = chatroom.is_emergency_transcript()
+                && writer
+                    .state_mut()
+                    .introduced
+                    .insert((*conversation_id, chatroom.chat_identifier.clone()));
+            let introduction = needs_introduction.then(|| {
+                let mut out = String::new();
+                writer
+                    .format_transcript_introduction(introduction_name(chatroom, config), &mut out);
+                out
+            });
             let state = writer.state_mut();
             // Reuse the chat's filename if we've already resolved it; otherwise
             // compute it once and memoize. `config`/`chatroom` are `&'a` and
@@ -226,8 +250,8 @@ where
             if let Some(at) = at {
                 state.record_chat(&filename, at);
             }
-            match state.files.entry(filename) {
-                Occupied(entry) => Ok(entry.into_mut()),
+            let file = match state.files.entry(filename) {
+                Occupied(entry) => entry.into_mut(),
                 Vacant(entry) => {
                     let mut path = config.options.export_path.clone();
                     path.push(entry.key());
@@ -239,9 +263,13 @@ where
                     if !file_exists {
                         W::write_file_header(&mut buf)?;
                     }
-                    Ok(entry.insert(buf))
+                    entry.insert(buf)
                 }
+            };
+            if let Some(introduction) = introduction {
+                file.write_all(introduction.as_bytes())?;
             }
+            Ok(file)
         }
         None => {
             let state = writer.state_mut();
@@ -386,18 +414,26 @@ where
 mod tests {
     use std::{
         collections::BTreeSet,
-        fs::{metadata, read_dir, read_to_string},
-        io::Write,
+        fs::{File, metadata, read_dir, read_to_string},
+        io::{BufWriter, Write},
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use imessage_database::tables::{chat::Chat, messages::Message};
+    use imessage_database::{
+        rusqlite::Connection,
+        tables::{chat::Chat, messages::Message},
+    };
 
     use crate::{
         Config, HTML, Options, TXT,
         app::{contacts::Name, export_type::ExportType, runtime::ORPHANED},
-        exporters::shared::driver::{MessageWriter, get_or_create_file_for, run_export},
+        exporters::shared::{
+            driver::{MessageWriter, get_or_create_file_for, run_export},
+            test_support::{
+                ORDINARY, PERSON, SERVICES, TRANSCRIPT, insert_message, transcript_config,
+            },
+        },
     };
 
     /// Whole Unix seconds, so no assertion can trip over a filesystem that
@@ -621,5 +657,207 @@ mod tests {
         let first = html.find("<p>first</p>").expect("first chat written");
         let second = html.find("<p>second</p>").expect("second chat written");
         assert!(first < second, "messages stay in database order");
+    }
+
+    /// Text of the introduction for a person named Jane Doe.
+    const INTRODUCTION: [&str; 2] = [
+        "Jane Doe has contacted emergency services via satellite and cannot receive calls or text messages at this time. You\u{2019}re receiving this transcript because Jane Doe has listed you as an emergency contact.",
+        "There may be delays due to satellite connection.",
+    ];
+
+    /// Export a [`transcript_config`] database with a person named Jane Doe.
+    fn export_transcript(export_type: ExportType, insert: impl FnOnce(&Connection)) -> Config {
+        let config = transcript_config(export_type, "Jane Doe", insert);
+        export(&config);
+        config
+    }
+
+    fn export(config: &Config) {
+        match config.options.export_type.as_ref().unwrap() {
+            ExportType::Txt => run_export(&mut TXT::new(config).unwrap()).unwrap(),
+            ExportType::Html => run_export(&mut HTML::new(config).unwrap()).unwrap(),
+        }
+    }
+
+    fn read_chat(config: &Config, chat: i32) -> String {
+        let filename = config.filename(&config.chatrooms[&chat]);
+        read_to_string(config.options.export_path.join(filename)).unwrap()
+    }
+
+    /// Messages from both senders in a transcript, the end of sharing, and
+    /// labelled messages in an ordinary chat.
+    fn insert_conversations(db: &Connection) {
+        insert_message(db, 1, TRANSCRIPT, PERSON, "Medical ID: Jane Doe", Some(2));
+        insert_message(db, 2, TRANSCRIPT, PERSON, "I fell & can't walk", Some(1));
+        insert_message(db, 3, TRANSCRIPT, SERVICES, "Help is on the way", Some(1));
+        insert_message(db, 4, TRANSCRIPT, PERSON, "Thank you", None);
+        insert_message(db, 5, TRANSCRIPT, PERSON, "", None);
+        db.execute_batch("UPDATE message SET item_type = 7, text = NULL WHERE ROWID = 5;")
+            .unwrap();
+        insert_message(db, 6, ORDINARY, PERSON, "I'm home", Some(1));
+        insert_message(db, 7, ORDINARY, 0, "Call me", Some(1));
+    }
+
+    #[test]
+    fn can_export_txt_emergency_transcript() {
+        let config = export_transcript(ExportType::Txt, insert_conversations);
+
+        let [first, second] = INTRODUCTION;
+        let expected = format!(
+            "{first}
+
+{second}
+
+May 17, 2022  5:30:42 PM
+Information sent to dispatcher
+Medical ID: Jane Doe
+
+May 17, 2022  5:31:42 PM
+Jane Doe to: Emergency Services
+I fell & can't walk
+
+May 17, 2022  5:32:42 PM
+Emergency Services
+Help is on the way
+
+May 17, 2022  5:33:42 PM
+Jane Doe
+Thank you
+
+May 17, 2022  5:34:42 PM Jane Doe stopped sharing Emergency SOS transcript of this conversation with you.
+
+"
+        );
+        assert_eq!(read_chat(&config, TRANSCRIPT), expected);
+
+        let expected = "May 17, 2022  5:35:42 PM
+Jane Doe
+I'm home
+
+May 17, 2022  5:36:42 PM
+Me
+Call me
+
+";
+        assert_eq!(read_chat(&config, ORDINARY), expected);
+    }
+
+    #[test]
+    fn can_export_html_emergency_transcript() {
+        let config = export_transcript(ExportType::Html, insert_conversations);
+
+        let header_path = config.options.export_path.join("header");
+        let mut header = BufWriter::new(File::create(&header_path).unwrap());
+        HTML::write_file_header(&mut header).unwrap();
+        header.flush().unwrap();
+        let header = read_to_string(header_path).unwrap();
+
+        let message = |rowid: i32, class: &str, time: &str, sender: &str, text: &str| {
+            format!(
+                "<div class=\"message\">\n    <div class=\"{class}\">\n        <p>\n            <span class=\"timestamp\">\n                <a title=\"Reveal in Messages app\" href=\"sms://open?message-guid=guid-{rowid}\">May 17, 2022  {time}</a>\n                \n            </span>\n            \n            <span class=\"sender\">{sender}</span>\n        </p>\n        \n        \n        \n        \n        \n        <hr>\n<div class=\"message_part\">\n    <span class=\"bubble\">{text}</span>\n    </div>\n\n        \n        \n    </div>\n</div>\n"
+            )
+        };
+
+        let [first, second] = INTRODUCTION;
+        let expected = [
+            header.clone(),
+            format!(
+                "\n<div class=\"announcement\">\n    <p>{first}</p>\n    <br>\n    <p>{second}</p>\n</div>\n"
+            ),
+            message(1, "received", "5:30:42 PM", "Information sent to dispatcher", "Medical ID: Jane Doe"),
+            message(2, "received", "5:31:42 PM", "Jane Doe to: Emergency Services", "I fell &amp; can&apos;t walk"),
+            message(3, "received", "5:32:42 PM", "Emergency Services", "Help is on the way"),
+            message(4, "received", "5:33:42 PM", "Jane Doe", "Thank you"),
+            "\n<div class=\"announcement\">\n    <p><span class=\"timestamp\">May 17, 2022  5:34:42 PM</span> Jane Doe stopped sharing Emergency SOS transcript of this conversation with you.</p>\n</div>\n".to_string(),
+            "</body></html>".to_string(),
+        ]
+        .concat();
+        assert_eq!(read_chat(&config, TRANSCRIPT), expected);
+
+        let expected = [
+            header,
+            message(6, "received", "5:35:42 PM", "Jane Doe", "I&apos;m home"),
+            message(7, "sent iMessage", "5:36:42 PM", "Me", "Call me"),
+            "</body></html>".to_string(),
+        ]
+        .concat();
+        assert_eq!(read_chat(&config, ORDINARY), expected);
+    }
+
+    #[test]
+    fn introduces_a_transcript_before_a_first_announcement() {
+        let insert = |db: &Connection| {
+            insert_message(db, 1, TRANSCRIPT, PERSON, "", None);
+            db.execute_batch("UPDATE message SET item_type = 8, text = NULL WHERE ROWID = 1;")
+                .unwrap();
+            insert_message(db, 2, TRANSCRIPT, PERSON, "Hello", Some(1));
+        };
+        for export_type in [ExportType::Txt, ExportType::Html] {
+            let config = export_transcript(export_type, insert);
+            let actual = read_chat(&config, TRANSCRIPT);
+
+            assert_eq!(actual.matches(INTRODUCTION[0]).count(), 1, "{actual}");
+            let introduction = actual.find(INTRODUCTION[1]).unwrap();
+            let announcement = actual.find("Location sent to emergency services.").unwrap();
+            assert!(introduction < announcement, "{actual}");
+        }
+    }
+
+    #[test]
+    fn introduces_a_transcript_when_a_date_filter_skips_its_start() {
+        let mut config = transcript_config(ExportType::Txt, "Jane Doe", |db| {
+            insert_message(db, 1, TRANSCRIPT, PERSON, "Skipped", Some(1));
+            db.execute_batch("UPDATE message SET date = 0 WHERE ROWID = 1;")
+                .unwrap();
+            insert_message(db, 2, TRANSCRIPT, PERSON, "Hello", Some(1));
+        });
+        config
+            .options
+            .query_context
+            .set_start("2022-05-17", &config.options.timezone)
+            .unwrap();
+        export(&config);
+
+        let [first, second] = INTRODUCTION;
+        assert_eq!(
+            read_chat(&config, TRANSCRIPT),
+            format!(
+                "{first}\n\n{second}\n\nMay 17, 2022  5:31:42 PM\nJane Doe to: Emergency Services\nHello\n\n"
+            )
+        );
+    }
+
+    /// Chat 3 has the same participants as [`TRANSCRIPT`], so both are written
+    /// to one file.
+    #[test]
+    fn introduces_each_transcript_once_in_a_shared_file() {
+        for (identifier, introductions) in
+            [("tsharing:+15555550100", 1), ("tsharing:+15555550101", 2)]
+        {
+            let config = export_transcript(ExportType::Txt, |db| {
+                db.execute(
+                    "INSERT INTO chat (ROWID, guid, chat_identifier, service_name)
+                     VALUES (3, 'second', ?1, 'SMS')",
+                    [identifier],
+                )
+                .unwrap();
+                db.execute_batch(
+                    "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (3, 1), (3, 2);",
+                )
+                .unwrap();
+                insert_message(db, 1, TRANSCRIPT, PERSON, "One", Some(1));
+                insert_message(db, 2, 3, PERSON, "Two", Some(1));
+                insert_message(db, 3, TRANSCRIPT, PERSON, "Three", Some(1));
+            });
+
+            let actual = read_chat(&config, TRANSCRIPT);
+            assert_eq!(actual, read_chat(&config, 3));
+            assert_eq!(
+                actual.matches(INTRODUCTION[0]).count(),
+                introductions,
+                "{actual}"
+            );
+            assert!(actual.starts_with(INTRODUCTION[0]), "{actual}");
+        }
     }
 }

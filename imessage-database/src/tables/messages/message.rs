@@ -211,7 +211,7 @@ use crate::{
             columns::MessageColumns,
             models::{
                 BubbleComponent, ConversationAVMode, FilterAction, GroupAction, Service,
-                SharedLocation,
+                SharedLocation, TranscriptLabel,
             },
             query_parts::{from_clause, message_query, prepare_message_query},
         },
@@ -980,6 +980,25 @@ impl Message {
             return Ok(Some(Translation::from_payload(&payload)?));
         }
         Ok(None)
+    }
+
+    /// Read the sender label of a message in a shared Emergency SOS transcript
+    /// ([`Chat::is_emergency_transcript`](crate::tables::chat::Chat::is_emergency_transcript)).
+    ///
+    /// Calling this reads a `BLOB` from the database.
+    ///
+    /// The label is the integer under `tsmt` in `message_summary_info`. Return
+    /// `None` if the summary or the key is missing, or if the value is `0`,
+    /// negative, or not an integer: none of these has a label in Messages. The
+    /// key was read from Apple's code and not seen in a real database.
+    #[must_use]
+    pub fn get_transcript_label(&self, db: &Connection) -> Option<TranscriptLabel> {
+        TranscriptLabel::from_code(
+            self.message_summary_info(db)?
+                .as_dictionary()?
+                .get("tsmt")?
+                .as_unsigned_integer(),
+        )
     }
 
     /// Parse the group action encoded by the message.

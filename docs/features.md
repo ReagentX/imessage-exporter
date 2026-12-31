@@ -147,6 +147,10 @@ This tool targets the current latest public release for Messages.app. It may wor
     - We combine chatrooms whose participants are the same people, comparing handle groups instead of handle rows
     - We combine split chatrooms with the same conversation mapping in `chat_lookup`
   - See [the duplicate problem](tables/duplicates.md) for the mechanism
+- Emergency SOS transcripts
+  - Detects chats in which someone shares their Emergency SOS via satellite transcript with their emergency contacts
+  - Displays the introduction from Messages before the first exported message
+  - Labels messages to and from emergency services, and information sent to the dispatcher, as in Messages
 - Announcements
   - Handles all types of chatroom announcements
     - Group photo changes, including changes recorded in Messages but hidden from the conversation

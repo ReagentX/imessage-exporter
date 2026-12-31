@@ -59,6 +59,11 @@ pub enum AnnouncementBody<'a> {
         /// participant arms).
         participant_name: &'a str,
     },
+    /// Introduction to a shared Emergency SOS transcript, not stored as a row.
+    TranscriptIntroduction {
+        /// Display name of the person in the emergency.
+        name: &'a str,
+    },
     Unknown,
 }
 
@@ -207,14 +212,24 @@ fn is_brand_logo_update(msg: &Message, announcement: &Announcement, config: &Con
 
 /// Return the display name of the business behind a brand-logo update in `msg`.
 ///
-/// Identify the business from the chat's sole participant after deduplication:
-/// one business can have several handles, and an unmapped handle counts as its
-/// own participant. Return `None` for any other number of participants, or if
-/// the participant has no name.
+/// Identify the business from the chat's [`sole_participant`].
 fn brand_name<'a>(msg: &Message, config: &'a Config) -> Option<&'a str> {
-    let handles = config.chatroom_participants.get(&msg.chat_rowid()?)?;
+    sole_participant(
+        config.chatroom_participants.get(&msg.chat_rowid()?)?,
+        config,
+    )
+}
+
+/// Return the display name of the only participant behind `handles` after
+/// deduplication: one participant can have several handles, and an unmapped
+/// handle counts as its own participant. Return `None` for any other number of
+/// participants, or if the participant has no name.
+pub(crate) fn sole_participant<'a, 'b>(
+    handles: impl IntoIterator<Item = &'b i32>,
+    config: &'a Config,
+) -> Option<&'a str> {
     let participants: BTreeSet<Participant> = handles
-        .iter()
+        .into_iter()
         .map(|handle_id| match config.real_participants.get(handle_id) {
             Some(group) => Participant::Group(*group),
             None => Participant::Handle(*handle_id),
@@ -223,9 +238,10 @@ fn brand_name<'a>(msg: &Message, config: &'a Config) -> Option<&'a str> {
     if participants.len() != 1 {
         return None;
     }
-    config
-        .resolve_participant(*handles.first()?)
-        .map(Name::get_display_name)
+    match participants.first()? {
+        Participant::Group(group) => config.participants.get(group).map(Name::get_display_name),
+        Participant::Handle(_) => None,
+    }
 }
 
 #[cfg(test)]
