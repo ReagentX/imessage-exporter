@@ -10,7 +10,10 @@ use imessage_database::{
     },
 };
 
-use crate::{app::runtime::Config, exporters::shared::time::format_message_date};
+use crate::{
+    app::{contacts::Name, runtime::Config},
+    exporters::shared::time::format_message_date,
+};
 
 /// Display name used in `ParticipantAdded` / `ParticipantRemoved`
 /// announcements when the handle can't be resolved.
@@ -85,7 +88,9 @@ impl<'a> From<ResolvedAnnouncement<'a>> for AnnouncementBody<'a> {
 ///   displayed with no actor in Messages. For [`GroupAction::ParticipantLeft`]
 ///   and [`GroupAction::PhoneNumberChanged`], use the event's subject as its
 ///   actor regardless of the flag;
-/// - the business for an RCS business's brand-logo update (see `brand_handle`);
+/// - the business for an RCS business's brand-logo update
+///   (see `is_brand_logo_update`), or `None` if we cannot name it
+///   (see `brand_name`);
 /// - the database owner, with their usual message display name, for a
 ///   [`GroupAction::ParticipantLeft`] sent by an Apple Messages for Business
 ///   handle (see `is_business_leave`);
@@ -103,15 +108,14 @@ pub fn resolve_announcement<'a>(
     ) || is_unattributed(msg, &announcement)
     {
         None
+    } else if is_brand_logo_update(msg, &announcement, config) {
+        brand_name(msg, config)
     } else {
-        let who = match brand_handle(msg, &announcement, config) {
-            Some(handle) => config.who(Some(handle), false, &msg.destination_caller_id),
-            None => config.who(
-                msg.handle_id,
-                msg.is_from_me() || is_business_leave(msg, &announcement, config),
-                &msg.destination_caller_id,
-            ),
-        };
+        let who = config.who(
+            msg.handle_id,
+            msg.is_from_me() || is_business_leave(msg, &announcement, config),
+            &msg.destination_caller_id,
+        );
         Some(if who == ME {
             config.options.custom_name.as_deref().unwrap_or(self_name)
         } else {
@@ -185,23 +189,29 @@ fn is_business_id(id: &str) -> bool {
     })
 }
 
-/// Return the RCS business's handle for a brand-logo update in `msg`, or
-/// `None` for other messages.
+/// `true` for an RCS business's brand-logo update.
 ///
 /// In Messages, brand logos are stored as [`GroupAction::GroupIconChangedHidden`]
 /// events with no sender (`handle_id` `0` or `NULL`) and an
-/// [`Attachment::is_brand_logo`] attachment. Identify the business from the
-/// chat's sole participant after deduplication: one business can have several
-/// handles, and an unmapped handle counts as its own participant. Query
-/// attachments last; return `None` on query errors.
-fn brand_handle(msg: &Message, announcement: &Announcement, config: &Config) -> Option<i32> {
-    if !matches!(
+/// [`Attachment::is_brand_logo`] attachment. Without the attachment, the sender
+/// is the database owner. Query attachments last; return `false` on query errors.
+fn is_brand_logo_update(msg: &Message, announcement: &Announcement, config: &Config) -> bool {
+    let source = &config.data_source;
+    matches!(
         announcement,
         Announcement::GroupAction(GroupAction::GroupIconChangedHidden)
-    ) || msg.handle_id.is_some_and(|id| id != 0)
-    {
-        return None;
-    }
+    ) && msg.handle_id.is_none_or(|id| id == 0)
+        && Attachment::from_message(source.db(), msg, &source.capabilities)
+            .is_ok_and(|attachments| attachments.iter().any(Attachment::is_brand_logo))
+}
+
+/// Return the display name of the business behind a brand-logo update in `msg`.
+///
+/// Identify the business from the chat's sole participant after deduplication:
+/// one business can have several handles, and an unmapped handle counts as its
+/// own participant. Return `None` for any other number of participants, or if
+/// the participant has no name.
+fn brand_name<'a>(msg: &Message, config: &'a Config) -> Option<&'a str> {
     let handles = config.chatroom_participants.get(&msg.chat_rowid()?)?;
     let participants: BTreeSet<Participant> = handles
         .iter()
@@ -213,12 +223,9 @@ fn brand_handle(msg: &Message, announcement: &Announcement, config: &Config) -> 
     if participants.len() != 1 {
         return None;
     }
-    let source = &config.data_source;
-    let attachments = Attachment::from_message(source.db(), msg, &source.capabilities).ok()?;
-    attachments
-        .iter()
-        .any(Attachment::is_brand_logo)
-        .then_some(*handles.first()?)
+    config
+        .resolve_participant(*handles.first()?)
+        .map(Name::get_display_name)
 }
 
 #[cfg(test)]
@@ -227,13 +234,16 @@ mod tests {
 
     use imessage_database::{
         message_types::variants::{Announcement, KeptMessage},
-        tables::messages::{Message, models::GroupAction},
+        tables::{
+            messages::{Message, models::GroupAction},
+            table::ME,
+        },
     };
 
     use super::{is_business_id, resolve_announcement};
     use crate::{
         Config, Options,
-        app::{contacts::Name, export_type::ExportType, runtime::UNKNOWN},
+        app::{contacts::Name, export_type::ExportType},
     };
 
     fn make_config() -> Config {
@@ -437,7 +447,8 @@ mod tests {
         config
             .chatroom_participants
             .insert(761, BTreeSet::from([5]));
-        for (handle, name) in [(5, "Brand"), (6, "Alice")] {
+        // `HandleGroups` always maps handle 0, the database owner.
+        for (handle, name) in [(0, ME), (5, "Brand"), (6, "Alice")] {
             config.participants.insert(handle, Name::fake_name(name));
             config.real_participants.insert(handle, handle);
         }
@@ -483,7 +494,7 @@ mod tests {
             .insert(761, BTreeSet::from([5, 6]));
         let msg = hidden_group_photo(0);
         let resolved = resolve_announcement(&msg, &config, "You").unwrap();
-        assert_eq!(resolved.who, Some(UNKNOWN));
+        assert_eq!(resolved.who, None);
     }
 
     #[test]
@@ -497,8 +508,32 @@ mod tests {
                 .insert(761, BTreeSet::from([5, unmapped]));
             let msg = hidden_group_photo(0);
             let resolved = resolve_announcement(&msg, &config, "You").unwrap();
-            assert_eq!(resolved.who, Some(UNKNOWN), "{unmapped}");
+            assert_eq!(resolved.who, None, "{unmapped}");
         }
+    }
+
+    #[test]
+    fn brand_logo_without_named_participant_has_no_actor() {
+        let mut config = brand_logo_config();
+        for participants in [BTreeSet::new(), BTreeSet::from([7])] {
+            config.chatroom_participants.insert(761, participants);
+            let msg = hidden_group_photo(0);
+            let resolved = resolve_announcement(&msg, &config, "You").unwrap();
+            assert_eq!(resolved.who, None);
+        }
+    }
+
+    #[test]
+    fn hidden_group_photo_without_brand_logo_keeps_database_owner() {
+        let config = brand_logo_config();
+        config
+            .data_source
+            .db()
+            .execute_batch("UPDATE temp.attachment SET transfer_name = 'GroupPhotoImage';")
+            .unwrap();
+        let msg = hidden_group_photo(0);
+        let resolved = resolve_announcement(&msg, &config, "You").unwrap();
+        assert_eq!(resolved.who, Some("You"));
     }
 
     #[test]
