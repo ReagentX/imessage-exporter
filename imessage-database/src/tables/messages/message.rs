@@ -178,7 +178,7 @@
 */
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Write,
     io::{Cursor, Read},
     sync::LazyLock,
@@ -232,6 +232,17 @@ use crate::{
 /// `message_summary_info` plist: `0x52` marks a two-character ASCII string.
 /// Built once because we search the summary of nearly every row.
 static UNSENT_PARTS_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\x52rp"));
+
+/// Searcher for the first of two keys that mark translation metadata in the
+/// bytes of `message_summary_info`. Built once because we search the summary
+/// of every row.
+static TRANSLATION_LANGUAGE_KEY: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"translationLanguage"));
+
+/// Searcher for the second translation key, needed only for a summary that
+/// contains [`TRANSLATION_LANGUAGE_KEY`].
+static TRANSLATED_TEXT_KEY: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"translatedText"));
 
 /// Row from the `message` table, with body and edit metadata parsed during row decoding.
 #[derive(Debug)]
@@ -325,6 +336,14 @@ pub struct Message {
     /// when the key is absent or not an unsigned integer. The default mode
     /// in Messages for an absent key is [`ConversationAVMode::Video`].
     pub conversation_av_mode: Option<ConversationAVMode>,
+    /// `true` when the bytes of `message_summary_info` contain both
+    /// `translationLanguage` and `translatedText`, for any `item_type`.
+    ///
+    /// The bytes are searched, not decoded: `true` means there is translation
+    /// metadata worth reading with [`get_translation`](Self::get_translation),
+    /// which can still fail. It is `false` if the query omitted
+    /// `message_summary_info`.
+    pub has_translation: bool,
 }
 
 // MARK: Rows
@@ -550,6 +569,9 @@ impl Message {
     /// - group events (`item_type` 1–3), to populate [`Self::is_unattributed`];
     /// - FaceTime or SharePlay rows (`item_type` 6), to populate [`Self::conversation_av_mode`].
     ///
+    /// Search the summary bytes of every row, without parsing them, to populate
+    /// [`Self::has_translation`].
+    ///
     /// Parsing is best effort: preserve parsed body components and edit
     /// metadata if text cannot be recovered. If only some parts were unsent and
     /// the body yields no content for the others, use the plain text instead.
@@ -560,6 +582,12 @@ impl Message {
         message_summary_info: Option<&[u8]>,
         has_payload: bool,
     ) {
+        // Few summaries contain the first key, so nearly every row costs one search.
+        self.has_translation = message_summary_info.is_some_and(|bytes| {
+            TRANSLATION_LANGUAGE_KEY.find(bytes).is_some()
+                && TRANSLATED_TEXT_KEY.find(bytes).is_some()
+        });
+
         // Check whether summary fields are needed before parsing the plist: we decode every row here.
         let is_group_event = matches!(self.item_type, 1..=3);
         let is_shareplay = self.is_shareplay();
@@ -946,55 +974,12 @@ impl Message {
         self.chat_id.or(self.deleted_from)
     }
 
-    /// `true` when the message summary includes translation metadata.
-    pub fn has_translation(&self, db: &Connection) -> bool {
-        // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
-        // `7472616E736C6174656454657874` -> "translatedText"
-        let query = format!(
-            "SELECT ROWID FROM {MESSAGE} 
-                WHERE message_summary_info IS NOT NULL 
-                AND length(message_summary_info) > 61 
-                AND instr(message_summary_info, X'7472616E736C6174696F6E4C616E6775616765') > 0 
-                AND instr(message_summary_info, X'7472616E736C6174656454657874') > 0 
-                AND ROWID = ?"
-        );
-        if let Ok(mut statement) = db.prepare_cached(&query) {
-            let result: Result<i32, _> = statement.query_row([self.rowid], |row| row.get(0));
-            result.is_ok()
-        } else {
-            false
-        }
-    }
-
     /// Parse translation metadata for the message.
     pub fn get_translation(&self, db: &Connection) -> Result<Option<Translation>, MessageError> {
         if let Some(payload) = self.message_summary_info(db) {
             return Ok(Some(Translation::from_payload(&payload)?));
         }
         Ok(None)
-    }
-
-    /// Cache message GUIDs whose summaries include translation metadata.
-    pub fn cache_translations(db: &Connection) -> Result<HashSet<String>, TableError> {
-        // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
-        // `7472616E736C6174656454657874` -> "translatedText"
-        let query = format!(
-            "SELECT guid FROM {MESSAGE} 
-                WHERE message_summary_info IS NOT NULL 
-                AND length(message_summary_info) > 61 
-                AND instr(message_summary_info, X'7472616E736C6174696F6E4C616E6775616765') > 0 
-                AND instr(message_summary_info, X'7472616E736C6174656454657874') > 0"
-        );
-
-        let mut statement = db.prepare(&query)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-
-        let mut guids = HashSet::new();
-        for guid_result in rows {
-            guids.insert(guid_result?);
-        }
-
-        Ok(guids)
     }
 
     /// Parse the group action encoded by the message.
@@ -1590,6 +1575,7 @@ impl Message {
             edited_parts: None,
             is_unattributed: false,
             conversation_av_mode: None,
+            has_translation: false,
         }
     }
 }

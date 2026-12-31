@@ -273,15 +273,12 @@ fn translated_mixed_run_keeps_translation() {
     };
 
     let mut config = config(ExportType::Txt);
-    config
-        .translated_messages
-        .insert("56FE94B9-2345-4A3C-A57F-949BDDDDF9FF".to_string());
     with_me(&mut config);
     let exporter = TXT::new(&config).unwrap();
 
     let mut message = Config::fake_message();
-    message.guid = "56FE94B9-2345-4A3C-A57F-949BDDDDF9FF".to_string();
     message.rowid = 548216; // row carrying the translation in test.db
+    message.has_translation = true;
     message.text = Some("Look \u{FFFC}".to_string());
 
     let sticker_path = current_dir()

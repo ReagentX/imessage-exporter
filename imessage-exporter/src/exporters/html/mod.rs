@@ -319,7 +319,6 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         resolver: &mut AttachmentResolver,
     ) -> <Self as PartBodyBuilder>::Body {
         let text = message.text.as_deref().unwrap_or_default();
-        let is_translated = self.config.is_translated(message);
 
         // Does this run carry an inline-rendered attachment? Apple's
         // `emoji_image` hint is the signal.
@@ -330,7 +329,7 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         // Inline path: text interleaved with glyph-sized static stickers in a
         // single bubble. Suppressed for translated messages so a translated
         // bubble and an inline sticker don't render side by side incoherently.
-        if has_inline_sticker && !is_translated {
+        if has_inline_sticker && !message.has_translation {
             let segments = self.interleave_segments(text, ranges, message, attachments, resolver);
             return PartBody::InlineBubble {
                 // Patched with the per-message jumbomoji class by the caller.
@@ -347,7 +346,7 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         // lost. (A sticker-only translated run has no text to preserve and falls
         // through to the block path).
         let has_text = ranges.iter().any(|range| range.attachment.is_none());
-        if has_inline_sticker && is_translated && has_text {
+        if has_inline_sticker && message.has_translation && has_text {
             let original = inline_segments_to_html(self.interleave_segments(
                 text,
                 ranges,

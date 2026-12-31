@@ -6,4 +6,5 @@ mod expressive_tests;
 mod filter_action_tests;
 mod guid_tests;
 mod query_tests;
+mod translation_tests;
 mod variant;
