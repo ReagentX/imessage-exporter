@@ -17,6 +17,7 @@
 use std::io::Cursor;
 
 use crabstep::deserializer::iter::Property;
+use memchr::memmem;
 use plist::{Dictionary, Value};
 
 /// Maximum scanner-result depth before traversal stops.
@@ -149,7 +150,7 @@ pub trait FromScannerResult: Sized {
         if !Self::MARKERS.is_empty()
             && !Self::MARKERS
                 .iter()
-                .any(|marker| data.windows(marker.len()).any(|window| window == *marker))
+                .any(|marker| memmem::find(data, marker).is_some())
         {
             return None;
         }
