@@ -131,7 +131,7 @@ pub enum URLOverride<'a> {
 pub enum Announcement<'a> {
     /// Location sent to emergency services (`item_type` 8), without a payload.
     EmergencyLocationSent,
-    /// All parts of the message were unsent.
+    /// All parts of the message were unsent, and no subject remains.
     FullyUnsent,
     /// Group action.
     GroupAction(GroupAction<'a>),

@@ -181,10 +181,12 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     io::{Cursor, Read},
+    sync::LazyLock,
 };
 
 use chrono::{DateTime, TimeZone, Utc};
 use crabstep::TypedStreamDeserializer;
+use memchr::memmem::Finder;
 use plist::Value;
 use rusqlite::{CachedStatement, Connection, Params, Result, Statement};
 
@@ -225,6 +227,11 @@ use crate::{
         streamtyped,
     },
 };
+
+/// Searcher for the `rp` key (unsent part indexes) in the bytes of a binary
+/// `message_summary_info` plist: `0x52` marks a two-character ASCII string.
+/// Built once because we search the summary of nearly every row.
+static UNSENT_PARTS_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\x52rp"));
 
 /// Row from the `message` table, with body and edit metadata parsed during row decoding.
 #[derive(Debug)]
@@ -307,6 +314,7 @@ pub struct Message {
     /// The components of the message body, parsed by a [`TypedStreamDeserializer`] or [`streamtyped::parse()`]
     pub components: Vec<BubbleComponent>,
     /// Parsed edit/unsent metadata from `message_summary_info`.
+    /// `None` for a row with no edit date unless at least one part was unsent.
     pub edited_parts: Option<EditedMessage>,
     /// `true` for a group event (`item_type` 1–3) with `true` or a nonzero
     /// integer under `uat` in `message_summary_info`.
@@ -536,12 +544,16 @@ impl Message {
     /// non-nullness of `payload_data`, including non-blob values.
     /// Parse summary bytes only for:
     ///
-    /// - edited messages ([`Self::is_edited`]), to populate [`Self::edited_parts`];
+    /// - rows with an edit date ([`Self::date_edited`]), to populate [`Self::edited_parts`];
+    /// - rows with no edit date whose summary contains the bytes of the `rp` key,
+    ///   to populate [`Self::edited_parts`] if at least one part was unsent;
     /// - group events (`item_type` 1–3), to populate [`Self::is_unattributed`];
     /// - FaceTime or SharePlay rows (`item_type` 6), to populate [`Self::conversation_av_mode`].
     ///
     /// Parsing is best effort: preserve parsed body components and edit
-    /// metadata if text cannot be recovered.
+    /// metadata if text cannot be recovered. If only some parts were unsent and
+    /// the body yields no content for the others, use the plain text instead.
+    /// If every part was unsent, ignore any content left on the row.
     pub(super) fn parse_body(
         &mut self,
         attributed_body: Option<&[u8]>,
@@ -551,16 +563,28 @@ impl Message {
         // Check whether summary fields are needed before parsing the plist: we decode every row here.
         let is_group_event = matches!(self.item_type, 1..=3);
         let is_shareplay = self.is_shareplay();
-        let is_edited = self.is_edited();
-        let summary = (is_group_event || is_shareplay || is_edited)
-            .then_some(message_summary_info)
-            .flatten()
+        let has_edit_date = self.date_edited != 0;
+        let summary = message_summary_info
+            .filter(|bytes| {
+                is_group_event
+                    || is_shareplay
+                    || has_edit_date
+                    || UNSENT_PARTS_KEY.find(bytes).is_some()
+            })
             .and_then(|bytes| Value::from_reader(Cursor::new(bytes)).ok());
 
-        let edited_parts = summary
+        // The key bytes can also occur inside other data. Without an edit date,
+        // only an unsent part shows that the message changed.
+        self.edited_parts = summary
             .as_ref()
-            .filter(|_| is_edited)
-            .and_then(|payload| EditedMessage::from_map(payload).ok());
+            .and_then(|payload| EditedMessage::from_map(payload).ok())
+            .filter(|edited| {
+                has_edit_date
+                    || edited
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part.status, EditStatus::Unsent))
+            });
         let is_unattributed = is_group_event && summary.as_ref().is_some_and(marks_unattributed);
         let conversation_av_mode = summary
             .as_ref()
@@ -571,13 +595,27 @@ impl Message {
         let mut text = None;
         let mut components = vec![];
         let mut balloon_bundle_id = None;
+        let mut lacks_content = false;
 
         if let Some(body) = attributed_body {
             // Attempt to deserialize the typedstream data
             let mut typedstream = TypedStreamDeserializer::new(body);
-            match parse_body_typedstream(typedstream.iter_root().ok(), edited_parts.as_ref()) {
+            match parse_body_typedstream(typedstream.iter_root().ok(), self.edited_parts.as_ref()) {
                 Some(parsed) => {
                     text = parsed.text;
+
+                    // Retracted components come from the edit metadata, not the
+                    // body. If the body adds nothing to them, the parts that were
+                    // not unsent survive only in the plain text.
+                    lacks_content = !self.is_fully_unsent()
+                        && !parsed.components.is_empty()
+                        && parsed
+                            .components
+                            .iter()
+                            .all(|part| matches!(part, BubbleComponent::Retracted));
+                    if lacks_content && text.as_deref().is_none_or(str::is_empty) {
+                        text = self.text.clone().or(text);
+                    }
 
                     // Single-link messages can render as URL previews even
                     // when `balloon_bundle_id` is missing.
@@ -623,13 +661,23 @@ impl Message {
         let balloon_bundle_id = balloon_bundle_id.or_else(|| self.balloon_bundle_id.clone());
 
         // If typedstream did not produce components, derive simple text ranges.
-        if components.is_empty() && text.is_some() {
+        if (components.is_empty() || lacks_content)
+            && text.as_deref().is_some_and(|text| !text.is_empty())
+        {
             components = parse_body_legacy(&text);
+        }
+
+        // Something the sender unsent must never be displayed: if every part was
+        // unsent, a body, text, or app data left on the row is not content. With
+        // no body or text, unsent parts are recorded only in the edit metadata.
+        if (components.is_empty() || self.is_fully_unsent())
+            && let Some(parsed) = parse_body_typedstream(None, self.edited_parts.as_ref())
+        {
+            components = parsed.components;
         }
 
         self.text = text;
         self.components = components;
-        self.edited_parts = edited_parts;
         self.balloon_bundle_id = balloon_bundle_id;
         self.is_unattributed = is_unattributed;
         self.conversation_av_mode = conversation_av_mode;
@@ -764,10 +812,16 @@ impl Message {
         matches!(self.variant(), Variant::PollUpdate)
     }
 
-    /// `true` when the message was [`edited`](crate::message_types::edited).
+    /// `true` when the message has [edited or unsent](crate::message_types::edited) parts:
+    /// [`date_edited`](Self::date_edited) is nonzero or [`edited_parts`](Self::edited_parts)
+    /// is populated.
+    ///
+    /// Messages can store an unsent message with no edit date. For such a row,
+    /// the result depends on body parsing: it is `false` if the query omitted
+    /// `message_summary_info`.
     #[must_use]
     pub fn is_edited(&self) -> bool {
-        self.date_edited != 0
+        self.date_edited != 0 || self.edited_parts.is_some()
     }
 
     /// `true` when the specified message component was [edited](crate::message_types::edited::EditStatus::Edited).
@@ -781,13 +835,19 @@ impl Message {
         false
     }
 
-    /// `true` when all message components were [unsent](crate::message_types::edited::EditStatus::Unsent).
+    /// `true` when the message has at least one component and all of them were
+    /// [unsent](crate::message_types::edited::EditStatus::Unsent).
+    ///
+    /// A [`subject`](Self::subject) can remain on such a message; see
+    /// [`get_announcement`](Self::get_announcement).
     #[must_use]
     pub fn is_fully_unsent(&self) -> bool {
         self.edited_parts.as_ref().is_some_and(|ep| {
-            ep.parts
-                .iter()
-                .all(|part| matches!(part.status, EditStatus::Unsent))
+            !ep.parts.is_empty()
+                && ep
+                    .parts
+                    .iter()
+                    .all(|part| matches!(part.status, EditStatus::Unsent))
         })
     }
 
@@ -1307,13 +1367,17 @@ impl Message {
     }
 
     /// Parse the announcement represented by this message.
+    ///
+    /// A [fully unsent](Self::is_fully_unsent) message is an announcement only
+    /// if its [`subject`](Self::subject) is absent or empty: Messages still
+    /// displays the subject after every part is unsent.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
             return Some(Announcement::GroupAction(action));
         }
 
-        if self.is_fully_unsent() {
+        if self.is_fully_unsent() && self.subject.as_deref().is_none_or(str::is_empty) {
             return Some(Announcement::FullyUnsent);
         }
 
