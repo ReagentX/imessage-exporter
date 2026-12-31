@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+
 use imessage_database::{
     message_types::variants::Announcement,
     tables::{
         attachment::Attachment,
+        chat_handle::Participant,
         messages::{Message, models::GroupAction},
         table::ME,
     },
@@ -188,7 +191,9 @@ fn is_business_id(id: &str) -> bool {
 /// In Messages, brand logos are stored as [`GroupAction::GroupIconChangedHidden`]
 /// events with no sender (`handle_id` `0` or `NULL`) and an
 /// [`Attachment::is_brand_logo`] attachment. Identify the business from the
-/// chat's sole participant. Query attachments last; return `None` on query errors.
+/// chat's sole participant after deduplication: one business can have several
+/// handles, and an unmapped handle counts as its own participant. Query
+/// attachments last; return `None` on query errors.
 fn brand_handle(msg: &Message, announcement: &Announcement, config: &Config) -> Option<i32> {
     if !matches!(
         announcement,
@@ -197,7 +202,14 @@ fn brand_handle(msg: &Message, announcement: &Announcement, config: &Config) -> 
     {
         return None;
     }
-    let participants = config.chatroom_participants.get(&msg.chat_rowid()?)?;
+    let handles = config.chatroom_participants.get(&msg.chat_rowid()?)?;
+    let participants: BTreeSet<Participant> = handles
+        .iter()
+        .map(|handle_id| match config.real_participants.get(handle_id) {
+            Some(group) => Participant::Group(*group),
+            None => Participant::Handle(*handle_id),
+        })
+        .collect();
     if participants.len() != 1 {
         return None;
     }
@@ -206,7 +218,7 @@ fn brand_handle(msg: &Message, announcement: &Announcement, config: &Config) -> 
     attachments
         .iter()
         .any(Attachment::is_brand_logo)
-        .then_some(*participants.first()?)
+        .then_some(*handles.first()?)
 }
 
 #[cfg(test)]
@@ -221,7 +233,7 @@ mod tests {
     use super::{is_business_id, resolve_announcement};
     use crate::{
         Config, Options,
-        app::{contacts::Name, export_type::ExportType},
+        app::{contacts::Name, export_type::ExportType, runtime::UNKNOWN},
     };
 
     fn make_config() -> Config {
@@ -449,6 +461,44 @@ mod tests {
         let msg = hidden_group_photo(0);
         let resolved = resolve_announcement(&msg, &config, "You").unwrap();
         assert_eq!(resolved.who, Some("Brand"));
+    }
+
+    #[test]
+    fn brand_logo_names_business_with_several_handles() {
+        let mut config = brand_logo_config();
+        config
+            .chatroom_participants
+            .insert(761, BTreeSet::from([5, 7, 8]));
+        config.real_participants.extend([(7, 5), (8, 5)]);
+        let msg = hidden_group_photo(0);
+        let resolved = resolve_announcement(&msg, &config, "You").unwrap();
+        assert_eq!(resolved.who, Some("Brand"));
+    }
+
+    #[test]
+    fn brand_logo_with_two_groups_names_no_business() {
+        let mut config = brand_logo_config();
+        config
+            .chatroom_participants
+            .insert(761, BTreeSet::from([5, 6]));
+        let msg = hidden_group_photo(0);
+        let resolved = resolve_announcement(&msg, &config, "You").unwrap();
+        assert_eq!(resolved.who, Some(UNKNOWN));
+    }
+
+    #[test]
+    fn brand_logo_with_unmapped_handle_names_no_business() {
+        // Handle 7 sorts after the mapped handle and handle 4 before it: the
+        // result cannot depend on which one comes first.
+        for unmapped in [4, 7] {
+            let mut config = brand_logo_config();
+            config
+                .chatroom_participants
+                .insert(761, BTreeSet::from([5, unmapped]));
+            let msg = hidden_group_photo(0);
+            let resolved = resolve_announcement(&msg, &config, "You").unwrap();
+            assert_eq!(resolved.who, Some(UNKNOWN), "{unmapped}");
+        }
     }
 
     #[test]
