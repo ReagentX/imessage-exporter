@@ -10,16 +10,16 @@ repository = "https://github.com/ReagentX/imessage-exporter"
 version = "0.0.0"
 
 [dependencies]
-chrono = "=0.4.45"
-plist = "=1.10.3"
-rusqlite = { version = "=0.41.1", features = ["blob", "bundled"] }
+chrono = "=0.4.46"
+plist = "=1.11.1"
+rusqlite = { version = "=0.44.0", features = ["blob", "bundled"] }
 sha1 = "=0.11.0"
 protobuf = "=3.7.2"
 lzma-rs = "=0.3.0"
 crabstep = { version = "=0.7.0", features = ["foundation"] }
 base64 = "=0.23.1"
 jzon = "=0.12.5"
-memchr = "=2.8.3"
+memchr = "=2.8.4"
 
 [features]
 proto-regen = ["dep:protobuf-codegen"]
