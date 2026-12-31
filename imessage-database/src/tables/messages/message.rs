@@ -1375,10 +1375,9 @@ impl Message {
     ///
     /// This column contains data used by [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage)s.
     pub fn raw_payload_data(&self, db: &Connection) -> Option<Vec<u8>> {
-        let mut buf = Vec::new();
-        open_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?
-            .read_to_end(&mut buf)
-            .ok()?;
+        let mut blob = open_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?;
+        let mut buf = Vec::with_capacity(blob.len());
+        blob.read_to_end(&mut buf).ok()?;
         Some(buf)
     }
 
@@ -1389,10 +1388,9 @@ impl Message {
     /// This column contains data used by [`edited`](crate::message_types::edited) iMessages.
     pub fn message_summary_info(&self, db: &Connection) -> Option<Value> {
         // Bulk-read the blob, then parse from memory.
-        let mut buf = Vec::new();
-        open_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?
-            .read_to_end(&mut buf)
-            .ok()?;
+        let mut blob = open_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?;
+        let mut buf = Vec::with_capacity(blob.len());
+        blob.read_to_end(&mut buf).ok()?;
         Value::from_reader(Cursor::new(buf)).ok()
     }
 
