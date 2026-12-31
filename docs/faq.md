@@ -4,6 +4,18 @@
 
 Ensure your terminal emulator has [full disk access](https://kb.synology.com/en-us/C2/tutorial/How_to_enable_Full_Disk_Access_on_a_Mac) if using the default location or ensure that the path to the database file is correct. You can enable this in System Settings > Privacy & Security > Full Disk Access.
 
+On Windows and Linux there is no local Messages database, so you must pass a path to an iOS backup or a copied `chat.db` with `-p`.
+
+***
+
+## Which apps can create a compatible iOS backup?
+
+Any local backup made by Finder, iTunes, or Apple Devices, encrypted or unencrypted. On Windows, if Apple Devices will not install or detect your phone, use iTunes instead. Pass the individual device's folder inside `Backup`, not `Backup` itself:
+
+- Finder or iTunes on macOS: `~/Library/Application Support/MobileSync/Backup/<device>`
+- iTunes for Windows from Apple's website: `%APPDATA%\Apple Computer\MobileSync\Backup\<device>`
+- iTunes or Apple Devices from the Microsoft Store: `%USERPROFILE%\Apple\MobileSync\Backup\<device>`
+
 ***
 
 ## Are emojis, tapbacks (reactions), and other special message features preserved in the export?
@@ -150,7 +162,7 @@ This is a complicated question that depends on CPU, database size, chosen export
 On my M1 Max MacBook Pro, approximate performance is as follows:
 
 | `--copy-method` | Messages exported per second |
-|---|---|
+| --- | --- |
 | `disabled` | > 145,000 |
 | `clone` | ≈ 42,000 |
 | `basic` | ≈ 350 |
