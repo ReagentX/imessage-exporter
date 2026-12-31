@@ -340,3 +340,47 @@ mod tests {
         assert_eq!(resolve_unsent_actor(&msg, &config, "You"), "Alice");
     }
 }
+
+#[cfg(test)]
+mod row_tests {
+    use crate::{
+        HTML, TXT,
+        app::export_type::ExportType,
+        exporters::shared::test_support::{
+            SAMPLE_DATE_LATER, config, read_row, render, unsent_summary,
+        },
+    };
+
+    #[test]
+    fn partially_unsent_row_with_unreadable_body_keeps_its_text() {
+        let config = config(ExportType::Txt);
+        let txt = TXT::new(&config).unwrap();
+        let html = HTML::new(&config).unwrap();
+        let summary = unsent_summary(2, &[0]);
+
+        for (date_edited, elapsed) in [
+            (0, ""),
+            (SAMPLE_DATE_LATER, " 1 hour, 49 seconds after sending"),
+        ] {
+            for (text, expected) in [
+                ("'Remaining text'", "Remaining text".to_string()),
+                ("NULL", format!("You unsent this message part{elapsed}!")),
+            ] {
+                let columns = format!("{date_edited} AS date_edited, {text} AS text");
+                let message = read_row(&config, &columns, Some(&[0, 1, 2]), &summary);
+                assert!(!message.is_announcement());
+
+                assert_eq!(
+                    render(&txt, &message),
+                    format!("May 17, 2022  5:29:42 PM\nMe\n{expected}\n\n")
+                );
+                assert_eq!(
+                    render(&html, &message)
+                        .matches(&format!("\">{expected}</span>"))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}

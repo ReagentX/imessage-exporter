@@ -1,4 +1,7 @@
-use imessage_database::tables::{attachment::Attachment, messages::Message, table::ME};
+use imessage_database::{
+    plist::{Dictionary, Value},
+    tables::{attachment::Attachment, messages::Message, table::ME},
+};
 
 use crate::{
     Config, Options,
@@ -46,6 +49,42 @@ pub(crate) fn received(text: &str, handle: i32) -> Message {
     message.date = SAMPLE_DATE;
     message.handle_id = Some(handle);
     message
+}
+
+/// Build a binary `message_summary_info` plist with `parts` body parts, unsent
+/// at the indexes in `unsent`.
+pub(crate) fn unsent_summary(parts: i64, unsent: &[i64]) -> Vec<u8> {
+    let ranges: Dictionary = (0..parts)
+        .map(|idx| (idx.to_string(), Value::Dictionary(Dictionary::new())))
+        .collect();
+    let indexes = unsent.iter().map(|idx| Value::Integer((*idx).into()));
+
+    let mut summary = Dictionary::new();
+    summary.insert("otr".to_string(), Value::Dictionary(ranges));
+    summary.insert("rp".to_string(), Value::Array(indexes.collect()));
+
+    let mut bytes = vec![];
+    Value::Dictionary(summary)
+        .to_writer_binary(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+/// Read a message from the local user at `SAMPLE_DATE` through the row reader.
+/// `columns` is SQL for result columns beyond the required ones.
+pub(crate) fn read_row(
+    config: &Config,
+    columns: &str,
+    body: Option<&[u8]>,
+    summary: &[u8],
+) -> Message {
+    let query = format!(
+        "SELECT 1 AS rowid, 'guid' AS guid, {SAMPLE_DATE} AS date, 1 AS is_from_me,
+                0 AS num_attachments, 0 AS num_replies, 'iMessage' AS service,
+                ?1 AS attributedBody, ?2 AS message_summary_info, {columns}"
+    );
+    let mut statement = config.data_source.db().prepare(&query).unwrap();
+    Message::row(&mut statement, [body, Some(summary)]).unwrap()
 }
 
 /// Build an export file for rendering `attachment` after a copy to `relative`

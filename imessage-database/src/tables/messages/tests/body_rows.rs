@@ -125,7 +125,13 @@ mod tests {
 
     #[test]
     fn rows_preserve_edits_with_missing_or_malformed_bodies() {
-        for (fixture, fully_unsent) in [("EditedAndUnsent", false), ("Deleted", true)] {
+        for (fixture, fully_unsent, date_edited) in [
+            ("EditedAndUnsent", false, 1),
+            ("Deleted", true, 1),
+            // Unsent messages can have no edit date.
+            ("EditedAndUnsent", false, 0),
+            ("Deleted", true, 0),
+        ] {
             let db = body_db();
             let summary = fs::read(format!("test_data/edited_message/{fixture}.plist")).unwrap();
             for (id, body, text) in [
@@ -135,8 +141,8 @@ mod tests {
             ] {
                 insert_body(&db, id, body, text);
                 db.execute(
-                    "UPDATE message SET date_edited = 1, message_summary_info = ?1 WHERE rowid = ?2",
-                    rusqlite::params![summary, id],
+                    "UPDATE message SET date_edited = ?1, message_summary_info = ?2 WHERE rowid = ?3",
+                    rusqlite::params![date_edited, summary, id],
                 )
                 .unwrap();
             }
@@ -161,8 +167,13 @@ mod tests {
                 );
                 assert_eq!(message.is_fully_unsent(), fully_unsent);
                 assert_eq!(message.is_part_edited(2), !fully_unsent);
-                if message.rowid != 1 {
-                    assert_eq!(message.components, [BubbleComponent::Retracted]);
+                match (message.rowid, fully_unsent) {
+                    (1, _) => {}
+                    // The parts that were not unsent survive only as plain text.
+                    (3, false) => {
+                        assert!(matches!(message.components[..], [BubbleComponent::Run(_)]));
+                    }
+                    _ => assert_eq!(message.components, [BubbleComponent::Retracted]),
                 }
             }
         }
