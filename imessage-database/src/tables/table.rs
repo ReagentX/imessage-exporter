@@ -134,12 +134,6 @@ pub fn get_connection(path: &Path) -> Result<Connection, TableError> {
                     // Read pages from the mapped region where SQLite supports it.
                     let _ = connection.pragma_update(None, "mmap_size", 8_589_934_592_i64); // up to 8 GiB
                     let _ = connection.pragma_update(None, "cache_size", -65_536_i64); // ~64 MiB
-                    // With SQLite 3.54 and later, a cached statement with a `col = ?` term is
-                    // expired after clearing its bindings. See #839.
-                    let _ = connection.set_db_config(
-                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
-                        true,
-                    );
                     Ok(connection)
                 }
                 Err(why) => Err(TableError::CannotConnect(TableConnectError::Permissions(
@@ -237,7 +231,7 @@ mod tests {
         process,
     };
 
-    use rusqlite::{Connection, Result, Row};
+    use rusqlite::{Connection, Result, Row, StatementStatus};
 
     use crate::error::table::{TableConnectError, TableError};
 
@@ -315,6 +309,38 @@ mod tests {
 
         assert!(get_connection(&db).is_ok());
 
+        remove_dir_all(&dir).unwrap();
+    }
+
+    /// `SQLite` 3.54 recompiled a cached `col = ?` statement on every use: see #839.
+    #[test]
+    fn connection_reuses_cached_statements_across_bindings() {
+        let dir = scratch("cached");
+        let db = dir.join("chat.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE attachment (filename TEXT);
+                 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                 CREATE INDEX message_attachment_join_idx ON message_attachment_join (message_id);",
+            )
+            .unwrap();
+        let connection = get_connection(&db).unwrap();
+        let sql = "SELECT a.filename FROM message_attachment_join j
+                   LEFT JOIN attachment a ON j.attachment_id = a.ROWID
+                   WHERE j.message_id = ?1";
+
+        // Clearing a binding of 0 or 1 can still expire the statement, so use neither.
+        for id in [10, 11, 12] {
+            let mut statement = connection.prepare_cached(sql).unwrap();
+            assert_eq!(statement.query_map([id], |_| Ok(())).unwrap().count(), 0);
+        }
+
+        let statement = connection.prepare_cached(sql).unwrap();
+        assert_eq!(statement.get_status(StatementStatus::RePrepare), 0);
+
+        drop(statement);
+        drop(connection);
         remove_dir_all(&dir).unwrap();
     }
 
