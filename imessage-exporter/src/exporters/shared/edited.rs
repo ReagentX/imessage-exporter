@@ -17,7 +17,7 @@ pub enum Edit<'a, R> {
         rows: Vec<R>,
     },
     /// `elapsed` carries the human-readable duration between send and unsend
-    /// (e.g. `"49 seconds"`) when both timestamps are available;
+    /// (e.g. `"49 seconds"`) when the message records when this part was unsent;
     /// `None` falls back to a duration-less phrasing.
     Unsent {
         who: &'a str,
@@ -136,11 +136,21 @@ pub fn normalize_edited<'a>(
             Some(Edit::Edited { rows })
         }
         EditStatus::Unsent => {
-            let elapsed = msg
-                .date()
-                .ok()
-                .zip(msg.date_edited().ok())
-                .and_then(|(s, e)| readable_diff(&s.with_timezone(zone), &e.with_timezone(zone)));
+            // There is one `date_edited` for the whole message: the time of its
+            // latest change. It dates this part only if no other part was
+            // unsent or edited.
+            let is_only_change = edited
+                .parts
+                .iter()
+                .filter(|part| part.status != EditStatus::Original)
+                .count()
+                == 1;
+            let elapsed = (is_only_change && msg.date != 0 && msg.date_edited != 0)
+                .then(|| msg.date().ok().zip(msg.date_edited().ok()))
+                .flatten()
+                .and_then(|(s, e)| readable_diff(&s.with_timezone(zone), &e.with_timezone(zone)))
+                // Empty for two dates within the same second
+                .filter(|elapsed| !elapsed.is_empty());
             let who = resolve_unsent_actor(msg, config, self_name);
             Some(Edit::Unsent { who, elapsed })
         }
@@ -250,6 +260,66 @@ mod tests {
             normalize_edited(&msg, &edited, 0, &config, "You"),
             Some(Edit::Unsent { elapsed: None, .. })
         ));
+    }
+
+    /// Elapsed time for the unsent part 0 of a message whose other parts have
+    /// the given statuses.
+    fn unsent_elapsed(date: i64, date_edited: i64, others: Vec<EditStatus>) -> Option<String> {
+        let config = make_config();
+        let mut msg = Config::fake_message();
+        msg.date = date;
+        msg.date_edited = date_edited;
+        let mut statuses = vec![EditStatus::Unsent];
+        statuses.extend(others);
+        let edited = EditedMessage {
+            parts: statuses
+                .into_iter()
+                .map(|status| EditedMessagePart {
+                    status,
+                    ..Default::default()
+                })
+                .collect(),
+            unsupported_handles: vec![],
+        };
+        match normalize_edited(&msg, &edited, 0, &config, "You") {
+            Some(Edit::Unsent { elapsed, .. }) => elapsed,
+            _ => panic!("expected Unsent"),
+        }
+    }
+
+    #[test]
+    fn normalize_unsent_elapsed_requires_a_single_changed_part() {
+        for (others, expected) in [
+            (vec![], Some("1 hour, 49 seconds")),
+            (vec![EditStatus::Original], Some("1 hour, 49 seconds")),
+            (vec![EditStatus::Unsent], None),
+            (vec![EditStatus::Edited], None),
+            (vec![EditStatus::Original, EditStatus::Edited], None),
+        ] {
+            let case = format!("{others:?}");
+            assert_eq!(
+                unsent_elapsed(DATE_A, DATE_B, others).as_deref(),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_unsent_elapsed_requires_known_distinct_dates() {
+        for (date, date_edited) in [
+            // Within the same second
+            (DATE_A, DATE_A + 1),
+            (DATE_A, 0),
+            (0, DATE_B),
+            (0, 0),
+        ] {
+            assert_eq!(
+                unsent_elapsed(date, date_edited, vec![]),
+                None,
+                "({date}, {date_edited})"
+            );
+        }
     }
 
     #[test]
@@ -410,10 +480,8 @@ mod row_tests {
         let html = HTML::new(&config).unwrap();
         let summary = unsent_summary(2, &[0, 1]);
 
-        for (date_edited, elapsed) in [
-            (0, ""),
-            (SAMPLE_DATE_LATER, " 1 hour, 49 seconds after sending"),
-        ] {
+        // Both parts were unsent, so `date_edited` does not date either of them.
+        for date_edited in [0, SAMPLE_DATE_LATER] {
             let mut clean_html = None;
             for (columns, body) in leftovers() {
                 let columns =
@@ -423,15 +491,12 @@ mod row_tests {
 
                 assert_eq!(
                     render(&txt, &message),
-                    format!(
-                        "May 17, 2022  5:29:42 PM\nMe\nSample subject\nYou unsent this message part{elapsed}!\nYou unsent this message part{elapsed}!\n\n"
-                    )
+                    "May 17, 2022  5:29:42 PM\nMe\nSample subject\nYou unsent this message part!\nYou unsent this message part!\n\n"
                 );
 
                 let actual = render(&html, &message);
-                let unsent =
-                    format!("<span class=\"unsent\">You unsent this message part{elapsed}!</span>");
-                assert_eq!(actual.matches(&unsent).count(), 2);
+                let unsent = "<span class=\"unsent\">You unsent this message part!</span>";
+                assert_eq!(actual.matches(unsent).count(), 2);
                 assert_eq!(actual.matches("class=\"message_part\"").count(), 2);
                 assert!(actual.contains("<span class=\"subject\">Sample subject</span>"));
                 assert_eq!(&actual, clean_html.get_or_insert_with(|| actual.clone()));
