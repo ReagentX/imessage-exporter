@@ -918,15 +918,18 @@ impl Message {
     }
 
     /// `true` when the message was sent by the database owner.
+    ///
+    /// For a shared location (`item_type` 4), treat a `NULL`
+    /// [`share_direction`](Self::share_direction) as `0`, as in
+    /// [`shared_location_kind`](Self::shared_location_kind).
     #[must_use]
     pub fn is_from_me(&self) -> bool {
         // Share direction and other handle are only populated for shared location messages,
         // so this check is only necessary for those
         if self.item_type == 4
-            && let (Some(other_handle), Some(share_direction)) =
-                (self.other_handle, self.share_direction)
+            && let Some(other_handle) = self.other_handle
         {
-            self.is_from_me || other_handle != 0 && share_direction == 0
+            self.is_from_me || other_handle != 0 && self.share_direction.unwrap_or(0) == 0
         } else {
             self.is_from_me
         }
@@ -1732,6 +1735,30 @@ mod shared_location_tests {
             location(1, None).shared_location_kind(),
             Some(SharedLocation::Stopped)
         );
+    }
+
+    #[test]
+    fn null_direction_has_the_same_sender_as_zero() {
+        for (other_handle, is_from_me) in [(None, false), (Some(0), false), (Some(7), true)] {
+            for direction in [None, Some(0)] {
+                let mut message = location(0, direction);
+                message.other_handle = other_handle;
+                assert_eq!(
+                    message.is_from_me(),
+                    is_from_me,
+                    "{other_handle:?}, {direction:?}"
+                );
+            }
+        }
+
+        let mut received = location(0, Some(1));
+        received.other_handle = Some(7);
+        assert!(!received.is_from_me());
+
+        let mut other_type = location(0, None);
+        other_type.other_handle = Some(7);
+        other_type.item_type = 0;
+        assert!(!other_type.is_from_me());
     }
 
     #[test]

@@ -862,6 +862,52 @@ Call me
         }
     }
 
+    #[test]
+    fn shared_location_without_a_direction_names_the_same_sender_as_zero() {
+        let insert = |db: &Connection| {
+            for (rowid, direction) in [(1, Some(0)), (2, None), (3, Some(1))] {
+                insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                db.execute(
+                    "UPDATE message SET text = NULL, item_type = 4, other_handle = ?2,
+                         share_direction = ?3
+                     WHERE ROWID = ?1",
+                    params![rowid, PERSON, direction],
+                )
+                .unwrap();
+            }
+        };
+
+        let config = export_transcript(ExportType::Txt, insert);
+        assert_eq!(
+            read_chat(&config, ORDINARY),
+            "May 17, 2022  5:30:42 PM
+Me
+Started sharing location!
+
+May 17, 2022  5:31:42 PM
+Me
+Started sharing location!
+
+May 17, 2022  5:32:42 PM
+Jane Doe
+Started sharing location!
+
+"
+        );
+
+        let config = export_transcript(ExportType::Html, insert);
+        let actual = read_chat(&config, ORDINARY);
+        for (content, count) in [
+            ("<div class=\"sent iMessage\">", 2),
+            ("<span class=\"sender\">Me</span>", 2),
+            ("<div class=\"received\">", 1),
+            ("<span class=\"sender\">Jane Doe</span>", 1),
+            ("Started sharing location!", 3),
+        ] {
+            assert_eq!(actual.matches(content).count(), count, "{content}");
+        }
+    }
+
     /// A poll, an update to it, and a vote are exported as one message, with the
     /// same edit on all three rows or none.
     #[test]
