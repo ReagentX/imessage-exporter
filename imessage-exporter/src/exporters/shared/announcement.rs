@@ -248,6 +248,7 @@ mod tests {
         let config = make_config();
         let mut msg = Config::fake_message();
         msg.item_type = 5;
+        msg.message_action_type = Some(0);
         let resolved = resolve_announcement(&msg, &config, "You").unwrap();
         assert!(matches!(
             resolved.announcement,

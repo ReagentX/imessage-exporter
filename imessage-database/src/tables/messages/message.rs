@@ -266,8 +266,9 @@ pub struct Message {
     /// Group action code.
     pub group_action_type: i32,
     /// Message action code; on a kept-message row (`item_type` 5), the kind
-    /// of message kept ([`KeptMessage`]).
-    pub message_action_type: i32,
+    /// of message kept ([`KeptMessage`]). `None` if the column is absent,
+    /// `NULL`, or not an `i32`.
+    pub message_action_type: Option<i32>,
     /// Messages' error code for the row; `0` for none.
     pub error: i64,
     /// GUID of the message this row references.
@@ -1507,7 +1508,7 @@ impl Message {
             share_direction: None,
             group_title: None,
             group_action_type: 0,
-            message_action_type: 0,
+            message_action_type: None,
             error: 0,
             associated_message_guid: None,
             associated_message_type: None,
