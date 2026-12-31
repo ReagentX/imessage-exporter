@@ -390,4 +390,80 @@ mod summary_tests {
             }
         }
     }
+
+    #[test]
+    fn fully_unsent_with_subject_keeps_one_component_per_part() {
+        let summary = to_bytes(summary(2, &[0, 1]));
+        let blank = fs::read("test_data/typedstream/Blank").unwrap();
+        let body = fs::read("test_data/typedstream/AttributedBodyTextOnly").unwrap();
+
+        for date_edited in [0, 1] {
+            // Nothing else is left on the first row; the others keep unsent content.
+            for (body, row_text, balloon, text) in [
+                (None, None, None, None),
+                (None, Some("plain text"), None, Some("plain text")),
+                (Some(&blank), None, Some("com.app"), Some("")),
+                (Some(&body), None, None, Some("Noter test")),
+            ] {
+                let mut msg = Message::blank();
+                msg.date_edited = date_edited;
+                msg.subject = Some("Subject".to_string());
+                msg.text = row_text.map(Into::into);
+                msg.balloon_bundle_id = balloon.map(Into::into);
+                msg.parse_body(body.map(Vec::as_slice), Some(&summary), false);
+
+                assert!(msg.is_edited());
+                assert!(msg.is_fully_unsent());
+                assert_eq!(msg.get_announcement(), None);
+                assert_eq!(
+                    msg.components,
+                    [BubbleComponent::Retracted, BubbleComponent::Retracted]
+                );
+                assert_eq!(msg.text.as_deref(), text);
+                assert_eq!(msg.balloon_bundle_id.as_deref(), balloon);
+            }
+        }
+    }
+
+    #[test]
+    fn fully_unsent_with_empty_subject() {
+        let summary = to_bytes(summary(2, &[0, 1]));
+        for date_edited in [0, 1] {
+            let mut msg = Message::blank();
+            msg.date_edited = date_edited;
+            msg.subject = Some(String::new());
+            msg.parse_body(None, Some(&summary), false);
+
+            assert!(msg.is_fully_unsent());
+            assert_eq!(msg.get_announcement(), Some(Announcement::FullyUnsent));
+        }
+    }
+
+    #[test]
+    fn empty_part_list_is_not_fully_unsent() {
+        let msg = parsed(1, &to_bytes(summary(0, &[])));
+
+        assert_eq!(msg.edited_parts.as_ref().unwrap().items(), 0);
+        assert!(!msg.is_fully_unsent());
+        assert_eq!(msg.get_announcement(), None);
+    }
+
+    #[test]
+    fn rows_without_a_body_or_unsent_parts_are_unchanged() {
+        let original = to_bytes(summary(1, &[]));
+        for (date_edited, summary) in [(0, None), (1, None), (1, Some(&original[..]))] {
+            let mut msg = Message::blank();
+            msg.date_edited = date_edited;
+            msg.parse_body(None, summary, false);
+            assert_eq!(msg.text, None);
+            assert_eq!(msg.components, []);
+
+            let mut msg = Message::blank();
+            msg.date_edited = date_edited;
+            msg.text = Some("plain text".to_string());
+            msg.parse_body(None, summary, false);
+            assert_eq!(msg.text.as_deref(), Some("plain text"));
+            assert!(matches!(msg.components[..], [BubbleComponent::Run(_)]));
+        }
+    }
 }

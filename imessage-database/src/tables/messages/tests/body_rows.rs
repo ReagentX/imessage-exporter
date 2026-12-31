@@ -168,7 +168,6 @@ mod tests {
                 assert_eq!(message.is_fully_unsent(), fully_unsent);
                 assert_eq!(message.is_part_edited(2), !fully_unsent);
                 match (message.rowid, fully_unsent) {
-                    (1, _) => {}
                     // The parts that were not unsent survive only as plain text.
                     (3, false) => {
                         assert!(matches!(message.components[..], [BubbleComponent::Run(_)]));

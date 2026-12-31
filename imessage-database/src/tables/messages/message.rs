@@ -553,6 +553,7 @@ impl Message {
     /// Parsing is best effort: preserve parsed body components and edit
     /// metadata if text cannot be recovered. If only some parts were unsent and
     /// the body yields no content for the others, use the plain text instead.
+    /// If every part was unsent, ignore any content left on the row.
     pub(super) fn parse_body(
         &mut self,
         attributed_body: Option<&[u8]>,
@@ -664,6 +665,15 @@ impl Message {
             && text.as_deref().is_some_and(|text| !text.is_empty())
         {
             components = parse_body_legacy(&text);
+        }
+
+        // Something the sender unsent must never be displayed: if every part was
+        // unsent, a body, text, or app data left on the row is not content. With
+        // no body or text, unsent parts are recorded only in the edit metadata.
+        if (components.is_empty() || self.is_fully_unsent())
+            && let Some(parsed) = parse_body_typedstream(None, self.edited_parts.as_ref())
+        {
+            components = parsed.components;
         }
 
         self.text = text;
@@ -825,13 +835,19 @@ impl Message {
         false
     }
 
-    /// `true` when all message components were [unsent](crate::message_types::edited::EditStatus::Unsent).
+    /// `true` when the message has at least one component and all of them were
+    /// [unsent](crate::message_types::edited::EditStatus::Unsent).
+    ///
+    /// A [`subject`](Self::subject) can remain on such a message; see
+    /// [`get_announcement`](Self::get_announcement).
     #[must_use]
     pub fn is_fully_unsent(&self) -> bool {
         self.edited_parts.as_ref().is_some_and(|ep| {
-            ep.parts
-                .iter()
-                .all(|part| matches!(part.status, EditStatus::Unsent))
+            !ep.parts.is_empty()
+                && ep
+                    .parts
+                    .iter()
+                    .all(|part| matches!(part.status, EditStatus::Unsent))
         })
     }
 
@@ -1351,13 +1367,17 @@ impl Message {
     }
 
     /// Parse the announcement represented by this message.
+    ///
+    /// A [fully unsent](Self::is_fully_unsent) message is an announcement only
+    /// if its [`subject`](Self::subject) is absent or empty: Messages still
+    /// displays the subject after every part is unsent.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
             return Some(Announcement::GroupAction(action));
         }
 
-        if self.is_fully_unsent() {
+        if self.is_fully_unsent() && self.subject.as_deref().is_none_or(str::is_empty) {
             return Some(Announcement::FullyUnsent);
         }
 

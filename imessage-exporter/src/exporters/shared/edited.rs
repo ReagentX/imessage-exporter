@@ -343,13 +343,32 @@ mod tests {
 
 #[cfg(test)]
 mod row_tests {
+    use std::{convert::identity, fs};
+
     use crate::{
         HTML, TXT,
         app::export_type::ExportType,
-        exporters::shared::test_support::{
-            SAMPLE_DATE_LATER, config, read_row, render, unsent_summary,
+        exporters::shared::{
+            reply::build_replies,
+            test_support::{SAMPLE_DATE_LATER, config, read_row, render, unsent_summary},
         },
     };
+
+    /// Result columns and `attributedBody` for content left on a row after every
+    /// part was unsent; the first entry leaves nothing.
+    fn leftovers() -> [(&'static str, Option<Vec<u8>>); 5] {
+        let fixture = |name| {
+            Some(fs::read(format!("../imessage-database/test_data/typedstream/{name}")).unwrap())
+        };
+        let url = "'com.apple.messages.URLBalloonProvider' AS balloon_bundle_id";
+        [
+            ("NULL AS text", None),
+            ("'Unsent text' AS text", None),
+            (url, fixture("Blank")),
+            (url, fixture("AttributedBodyTextOnly")),
+            ("NULL AS text", fixture("AttributedBodyTextOnly")),
+        ]
+    }
 
     #[test]
     fn partially_unsent_row_with_unreadable_body_keeps_its_text() {
@@ -381,6 +400,72 @@ mod row_tests {
                     1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fully_unsent_row_renders_only_its_subject_and_unsent_parts() {
+        let config = config(ExportType::Txt);
+        let txt = TXT::new(&config).unwrap();
+        let html = HTML::new(&config).unwrap();
+        let summary = unsent_summary(2, &[0, 1]);
+
+        for (date_edited, elapsed) in [
+            (0, ""),
+            (SAMPLE_DATE_LATER, " 1 hour, 49 seconds after sending"),
+        ] {
+            let mut clean_html = None;
+            for (columns, body) in leftovers() {
+                let columns =
+                    format!("{date_edited} AS date_edited, 'Sample subject' AS subject, {columns}");
+                let message = read_row(&config, &columns, body.as_deref(), &summary);
+                assert!(!message.is_announcement());
+
+                assert_eq!(
+                    render(&txt, &message),
+                    format!(
+                        "May 17, 2022  5:29:42 PM\nMe\nSample subject\nYou unsent this message part{elapsed}!\nYou unsent this message part{elapsed}!\n\n"
+                    )
+                );
+
+                let actual = render(&html, &message);
+                let unsent =
+                    format!("<span class=\"unsent\">You unsent this message part{elapsed}!</span>");
+                assert_eq!(actual.matches(&unsent).count(), 2);
+                assert_eq!(actual.matches("class=\"message_part\"").count(), 2);
+                assert!(actual.contains("<span class=\"subject\">Sample subject</span>"));
+                assert_eq!(&actual, clean_html.get_or_insert_with(|| actual.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn undated_fully_unsent_reply_renders_only_unsent_parts() {
+        let config = config(ExportType::Txt);
+        let txt = TXT::new(&config).unwrap();
+        let html = HTML::new(&config).unwrap();
+        let summary = unsent_summary(1, &[0]);
+
+        for (columns, body) in leftovers() {
+            let columns = format!("'parent' AS thread_originator_guid, {columns}");
+            let mut replies = vec![read_row(&config, &columns, body.as_deref(), &summary)];
+            assert!(replies[0].is_announcement());
+
+            let rendered = build_replies(&txt, Some(&mut replies), 64, identity)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                rendered[0].body,
+                "    May 17, 2022  5:29:42 PM\n    Me\n    You unsent this message part!\n"
+            );
+
+            let rendered = build_replies(&html, Some(&mut replies), 64, identity)
+                .unwrap()
+                .unwrap();
+            let actual = &rendered[0].body;
+            assert_eq!(actual.matches("You unsent this message part!").count(), 1);
+            assert_eq!(actual.matches("class=\"message_part\"").count(), 1);
+            assert!(!actual.contains("Unsent text") && !actual.contains("Noter test"));
         }
     }
 }
