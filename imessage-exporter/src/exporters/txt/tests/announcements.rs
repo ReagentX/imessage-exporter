@@ -413,6 +413,18 @@ fn can_format_txt_transcript_sharing_stopped() {
 }
 
 #[test]
+fn can_format_txt_transcript_introduction() {
+    let config = config(ExportType::Txt);
+    let exporter = TXT::new(&config).unwrap();
+
+    let mut actual = String::new();
+    exporter.format_transcript_introduction("Jane <Doe>", &mut actual);
+    let expected = "Jane <Doe> has contacted emergency services via satellite and cannot receive calls or text messages at this time. You\u{2019}re receiving this transcript because Jane <Doe> has listed you as an emergency contact.\n\nThere may be delays due to satellite connection.\n\n";
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn can_format_txt_emergency_location_sent() {
     let mut config = config(ExportType::Txt);
     with_me(&mut config);

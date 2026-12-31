@@ -215,6 +215,21 @@ impl Chat {
         ChatFilterStatus::from_code(self.is_filtered)
     }
 
+    /// `true` for a shared emergency transcript: the read-only chat where
+    /// Messages shows someone's Emergency SOS via satellite conversation to
+    /// their emergency contacts.
+    ///
+    /// The [`chat_identifier`](Self::chat_identifier) of such a chat starts with
+    /// `tsharing:`, in lowercase. The prefix was read from Apple's code in macOS
+    /// 27.3.1 (26C91) and not seen in a real database.
+    ///
+    /// Each message can say who it was for: see
+    /// [`Message::get_transcript_label`](crate::tables::messages::Message::get_transcript_label).
+    #[must_use]
+    pub fn is_emergency_transcript(&self) -> bool {
+        self.chat_identifier.starts_with("tsharing:")
+    }
+
     /// Parse [`Properties`] from the chat's plist blob.
     ///
     /// Calling this reads a BLOB from the database.
@@ -273,6 +288,48 @@ mod test_filter_status {
     fn display_names_the_unknown_code() {
         assert_eq!(ChatFilterStatus::Junk.to_string(), "Junk");
         assert_eq!(ChatFilterStatus::Unknown(7).to_string(), "Unknown (7)");
+    }
+}
+
+#[cfg(test)]
+mod test_emergency_transcript {
+    use crate::tables::chat::Chat;
+
+    fn is_transcript(chat_identifier: &str) -> bool {
+        Chat {
+            rowid: 1,
+            chat_identifier: chat_identifier.to_string(),
+            service_name: None,
+            display_name: None,
+            is_filtered: None,
+            is_blackholed: None,
+            is_pending_review: None,
+        }
+        .is_emergency_transcript()
+    }
+
+    #[test]
+    fn prefix_marks_a_transcript() {
+        assert!(is_transcript("tsharing:+15555550100"));
+        assert!(is_transcript("tsharing:"));
+    }
+
+    #[test]
+    fn other_identifiers_are_not_transcripts() {
+        for identifier in [
+            "",
+            "+15555550100",
+            "chat123456789",
+            "tsharing",
+            "tsharing+15555550100",
+            " tsharing:+15555550100",
+            "+15555550100tsharing:",
+            "chat:tsharing:+15555550100",
+            "TSHARING:+15555550100",
+            "Tsharing:+15555550100",
+        ] {
+            assert!(!is_transcript(identifier), "{identifier}");
+        }
     }
 }
 

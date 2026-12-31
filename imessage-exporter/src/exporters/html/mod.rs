@@ -26,6 +26,7 @@ use crate::{
             reply::{build_replies, build_tapbacks},
             tapback::resolve_tapback,
             time::message_time,
+            transcript::sender_line,
         },
     },
 };
@@ -183,6 +184,13 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         if wrap_newlines {
             out.push('\n');
         }
+    }
+
+    fn format_transcript_introduction(&self, name: &str, out: &mut String) {
+        let kind = AnnouncementBody::TranscriptIntroduction { name };
+        out.push('\n');
+        render_template_into(&AnnouncementInnerVM { kind }, out);
+        out.push('\n');
     }
 
     fn format_shareplay(&self, msg: &Message) -> &'static str {
@@ -434,11 +442,7 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
             date,
             read_after,
             reply_anchor,
-            sender: self.config.who(
-                message.handle_id,
-                message.is_from_me(),
-                &message.destination_caller_id,
-            ),
+            sender: sender_line(message, self.config),
             is_deleted: message.is_deleted(),
             subject: message.subject.as_deref(),
             shareplay: message

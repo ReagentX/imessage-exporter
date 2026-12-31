@@ -53,6 +53,11 @@
         {%- endmatch -%}
         {%- endif %}</p>
 </div>
+{%- when AnnouncementBody::TranscriptIntroduction { name } -%}<div class="announcement">
+    <p>{{ name }} has contacted emergency services via satellite and cannot receive calls or text messages at this time. You’re receiving this transcript because {{ name }} has listed you as an emergency contact.</p>
+    <br>
+    <p>There may be delays due to satellite connection.</p>
+</div>
 {%- when AnnouncementBody::Unknown -%}<div class="announcement">
     <p>Unable to format announcement!</p>
 </div>
