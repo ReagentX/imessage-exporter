@@ -804,28 +804,31 @@ impl Message {
         self.expressive_send_style_id.is_some()
     }
 
-    /// `true` when the message has a [URL preview](crate::message_types::url).
+    /// `true` when the message has a [URL preview](crate::message_types::url),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_url(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::URL))
+        matches!(self.custom_balloon(), Some(CustomBalloon::URL))
     }
 
-    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage).
+    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_handwriting(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Handwriting))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Handwriting))
     }
 
-    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message.
+    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message,
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_digital_touch(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::DigitalTouch))
+        matches!(self.custom_balloon(), Some(CustomBalloon::DigitalTouch))
     }
 
-    /// `true` when the message is a [`Poll`].
+    /// `true` when the message is a [`Poll`], [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_poll(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Polls))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Polls))
     }
 
     /// `true` when the message is a [`PollVote`](crate::message_types::polls::PollVote).
@@ -834,10 +837,10 @@ impl Message {
         self.associated_message_type == Some(4000)
     }
 
-    /// `true` when the message adds or updates poll options.
+    /// `true` when the message adds or updates poll options, edited or not.
     #[must_use]
     pub fn is_poll_update(&self) -> bool {
-        matches!(self.variant(), Variant::PollUpdate)
+        matches!(self.get_app_variant(), Some(Variant::PollUpdate))
     }
 
     /// `true` when the message has [edited or unsent](crate::message_types::edited) parts:
@@ -1276,6 +1279,10 @@ impl Message {
 
     // MARK: Variant
     /// Classify the message using its associated-message fields and app balloon bundle ID.
+    ///
+    /// Every message with [edited or unsent](Self::is_edited) parts is
+    /// [`Variant::Edited`]; read its app balloon with
+    /// [`custom_balloon`](Self::custom_balloon).
     #[must_use]
     pub fn variant(&'_ self) -> Variant<'_> {
         // Edited messages expose their original type through `edited_parts`.
@@ -1308,9 +1315,37 @@ impl Message {
         Variant::Normal
     }
 
-    /// Classify app-message variants from the balloon bundle ID.
+    /// Return the app balloon of the message, whatever its edit state.
+    ///
+    /// For a message with [edited or unsent](Self::is_edited) parts,
+    /// [`variant`](Self::variant) is [`Variant::Edited`] and does not name the
+    /// balloon. Such a message has one only if its
+    /// [`components`](Self::components) include [`BubbleComponent::App`]: after
+    /// every part is unsent, the bundle ID left on the row is not content.
+    ///
+    /// Return `None` for a poll vote or [poll update](Self::is_poll_update):
+    /// both belong to the original poll.
+    #[must_use]
+    pub fn custom_balloon(&self) -> Option<CustomBalloon<'_>> {
+        match self.get_app_variant()? {
+            Variant::App(balloon) => Some(balloon),
+            _ => None,
+        }
+    }
+
+    /// Classify app-message variants from the balloon bundle ID, whatever the
+    /// edit state of the message.
     #[must_use]
     fn get_app_variant(&self) -> Option<Variant<'_>> {
+        // Any other type is a tapback, a poll vote, or unknown, whatever its bundle ID.
+        if !matches!(self.associated_message_type, Some(0 | 2 | 3)) {
+            return None;
+        }
+        // The bundle ID stays on the row after the app content is unsent.
+        if self.is_edited() && !self.components.contains(&BubbleComponent::App) {
+            return None;
+        }
+
         let bundle_id = parse_balloon_bundle_id(self.balloon_bundle_id.as_deref())?;
         let custom = match bundle_id {
             "com.apple.messages.URLBalloonProvider" => CustomBalloon::URL,

@@ -414,14 +414,14 @@ where
 mod tests {
     use std::{
         collections::BTreeSet,
-        fs::{File, metadata, read_dir, read_to_string},
+        fs::{File, metadata, read, read_dir, read_to_string},
         io::{BufWriter, Write},
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
     use imessage_database::{
-        rusqlite::Connection,
+        rusqlite::{Connection, params},
         tables::{chat::Chat, messages::Message},
     };
 
@@ -431,7 +431,8 @@ mod tests {
         exporters::shared::{
             driver::{MessageWriter, get_or_create_file_for, run_export},
             test_support::{
-                ORDINARY, PERSON, SERVICES, TRANSCRIPT, insert_message, transcript_config,
+                ORDINARY, PERSON, SAMPLE_DATE_LATER, SERVICES, TRANSCRIPT, insert_message,
+                transcript_config, unsent_summary,
             },
         },
     };
@@ -858,6 +859,64 @@ Call me
             ("<img src=\"/photos/photo.jpg\"", 3),
         ] {
             assert_eq!(actual.matches(content).count(), count, "{content}");
+        }
+    }
+
+    /// A poll, an update to it, and a vote are exported as one message, with the
+    /// same edit on all three rows or none.
+    #[test]
+    fn edited_polls_export_once_with_their_votes() {
+        let fixture =
+            |path| read(format!("../imessage-database/test_data/{path}")).expect("fixture exists");
+        let body = fixture("typedstream/AppMessage");
+        let poll = fixture("app_message/PollCreate.plist");
+        let vote = fixture("app_message/PollVote.plist");
+        let one_of_two_unsent = Some(unsent_summary(2, &[0]));
+
+        let mut unedited = None;
+        for (date_edited, summary) in [
+            (0, None),
+            (SAMPLE_DATE_LATER, None),
+            (0, one_of_two_unsent.clone()),
+            (SAMPLE_DATE_LATER, one_of_two_unsent),
+        ] {
+            let insert = |db: &Connection| {
+                for (rowid, associated_type, target, payload) in [
+                    (1, 0, None, &poll),
+                    (2, 2, Some("guid-1"), &poll),
+                    (3, 4000, Some("guid-1"), &vote),
+                ] {
+                    insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                    db.execute(
+                        "UPDATE message SET text = NULL, date_edited = ?2,
+                             message_summary_info = ?3, associated_message_type = ?4,
+                             associated_message_guid = ?5, payload_data = ?6,
+                             attributedBody = ?7,
+                             balloon_bundle_id = 'com.apple.messages.Polls'
+                         WHERE ROWID = ?1",
+                        params![
+                            rowid,
+                            date_edited,
+                            summary,
+                            associated_type,
+                            target,
+                            payload,
+                            body
+                        ],
+                    )
+                    .unwrap();
+                }
+            };
+
+            let actual = [ExportType::Txt, ExportType::Html]
+                .map(|export_type| read_chat(&export_transcript(export_type, insert), ORDINARY));
+            assert_eq!(
+                actual[0],
+                "May 17, 2022  5:30:42 PM\nJane Doe\n- Option 1 (0)\n- Option 2 (1)\n  - +12223334444\n- Option 3 (0)\n- Option 4 (0)\n\n"
+            );
+            assert_eq!(actual[1].matches("<div class=\"message\">").count(), 1);
+            assert_eq!(actual[1].matches("<div class=\"app\">").count(), 1);
+            assert_eq!(&actual, unedited.get_or_insert_with(|| actual.clone()));
         }
     }
 
