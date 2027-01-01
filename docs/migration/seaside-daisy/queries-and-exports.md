@@ -26,7 +26,7 @@ Keep using your existing commands. To omit the "Read by" note from exported mess
 
 If you parse cache progress in a script, expect four steps instead of five. We no longer print `Caching translations`.
 
-In 5.0, you could get two files on a case-sensitive file system for conversations with the same filename apart from capitalization. In 6.0, we write both conversations to one file on any file system, using the capitalization of the first filename we encounter.
+On some file systems, two conversations can have different filenames that open the same file, such as names that differ only by capitalization on macOS. In 5.0, you’d get their messages out of order and, in HTML, more than one footer. In 6.0, we write both conversations to that file in order, using the first filename we encounter.
 
 If you parse exported text, update your scripts for the following changes.
 
