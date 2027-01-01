@@ -2,7 +2,7 @@
 
 ## New match arms
 
-Update exhaustive matches on `Announcement`:
+Handle the following variants in exhaustive matches on `Announcement`.
 
 | 5.0 variant | 6.0 variant |
 | --- | --- |
@@ -11,11 +11,11 @@ Update exhaustive matches on `Announcement`:
 | No equivalent | `TranscriptSharingStopped`, for `item_type` `7` |
 | No equivalent | `UnknownEvent(UnknownEvent)`, for an unrecognized event with no subject and no body |
 
-`KeptMessage` is `Audio`, `Video`, `App`, `Unspecified` when the row records no kind, or `Unknown(i32)` for an unrecognized code.
+Match on `KeptMessage::Audio`, `Video`, or `App` for known codes. Use `Unspecified` for a missing code and `Unknown(i32)` for an unrecognized one.
 
-In 5.0, `get_announcement()` returned `None` and `is_announcement()` returned `false` for the rows without an equivalent. Code that renders those rows as ordinary messages no longer receives them on that path.
+In 5.0, you’d get `None` from `get_announcement()` and `false` from `is_announcement()` for the three events without a 5.0 equivalent. In 6.0, handle them as announcements instead of ordinary messages.
 
-Update exhaustive matches on `GroupAction`:
+Update exhaustive matches on `GroupAction` as well.
 
 | 5.0 result | 6.0 variant |
 | --- | --- |
@@ -24,11 +24,11 @@ Update exhaustive matches on `GroupAction`:
 | `None` | `ChatBackgroundChangedHidden` |
 | `None` | `ChatBackgroundSensitive` |
 
-`StickerEffect` gains `Malformed`. `get_sticker_effect()` returns it where 5.0 returned `Other("Unknown")` for an effect name with no end. Both display as `Unknown`.
+Add a match arm for `StickerEffect::Malformed`. For an unterminated effect name, expect `Malformed` from `get_sticker_effect()` in 6.0 and `Other("Unknown")` in 5.0. In either version, you’ll see `Unknown` in the formatted output.
 
 ## Events without an actor
 
-Check `is_unattributed` before naming the sender of a group event. When it is `true`, Messages displays the event without an actor. `ParticipantLeft` and `PhoneNumberChanged` are exceptions: their sender is the subject of the event, so name it regardless.
+For `Announcement::GroupAction`, check `is_unattributed` before naming the sender. With `true`, omit the sender’s name as in Messages, except for `ParticipantLeft` and `PhoneNumberChanged`. Always name the person who left or changed their number.
 
 ```rust,no_run
 use imessage_database::{
@@ -37,22 +37,22 @@ use imessage_database::{
 };
 
 fn has_actor(message: &Message) -> bool {
-    !message.is_unattributed
-        || matches!(
-            message.get_announcement(),
-            Some(Announcement::GroupAction(
-                GroupAction::ParticipantLeft | GroupAction::PhoneNumberChanged(_)
-            ))
-        )
+    match message.get_announcement() {
+        Some(Announcement::EmergencyLocationSent | Announcement::UnknownEvent(_)) => false,
+        Some(Announcement::GroupAction(
+            GroupAction::ParticipantLeft | GroupAction::PhoneNumberChanged(_),
+        )) => true,
+        _ => !message.is_unattributed,
+    }
 }
 ```
 
-`EmergencyLocationSent` and `UnknownEvent` never have an actor.
+Omit the actor for `EmergencyLocationSent` and `UnknownEvent` regardless of `is_unattributed`.
 
-Call `is_failed()` to find group events that were not delivered.
+Call `is_failed()` to check for delivery failures on group events.
 
 ## FaceTime and SharePlay
 
-`is_shareplay()` is still `true` for both FaceTime and SharePlay rows. To label them apart, read `conversation_av_mode`: `Some(ConversationAVMode::AVLess)` is SharePlay, and any other value is FaceTime.
+You’ll still get `true` from `is_shareplay()` for both FaceTime and SharePlay. To choose the label, check `conversation_av_mode`. Use SharePlay for `Some(ConversationAVMode::AVLess)` and FaceTime for every other value, including `None`.
 
 [Back to the migration guide](README.md).

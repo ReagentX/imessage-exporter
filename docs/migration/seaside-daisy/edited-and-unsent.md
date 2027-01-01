@@ -2,9 +2,9 @@
 
 ## Unsent messages without an edit date
 
-An unsent message can have a `date_edited` of `0`. In 5.0 it decoded as an empty message. In 6.0, `edited_parts` is populated, `is_edited()` is `true`, and `variant()` returns `Variant::Edited`.
+You may find `0` in `date_edited` even after the sender unsent a message. In 5.0, you’d decode an empty message in this case. In 6.0, you can read the unsent parts from `edited_parts`.
 
-Replace checks of `date_edited` with `is_edited()`:
+Use `is_edited()` instead of checking `date_edited`. For these messages, expect `true` from `is_edited()` and `Variant::Edited` from `variant()`.
 
 ```rust,no_run
 use imessage_database::tables::messages::Message;
@@ -14,13 +14,13 @@ fn was_changed(message: &Message) -> bool {
 }
 ```
 
-Do not assume that a message with `edited_parts` has an edit date. Decoding `date_edited` when it is `0` produces the Messages epoch, not an error.
+Check `date_edited` before decoding the timestamp, even with `Some` in `edited_parts`. If you decode `0`, you’ll get the Messages epoch without an error.
 
 ## Fully unsent messages
 
-`is_fully_unsent()` returns `false` for a message with an empty part list. It returned `true` in 5.0.
+For an empty part list, expect `false` from `is_fully_unsent()` in 6.0 and `true` in 5.0.
 
-`get_announcement()` returns `Announcement::FullyUnsent` only if the message has no subject left. When one remains, the message is not an announcement: display its `subject` and its components.
+Even after the sender unsends every part, you may still see a subject in Messages. Expect `Announcement::FullyUnsent` from `get_announcement()` only for a missing or empty subject. Otherwise, display the `subject` and the individual components.
 
 ```rust,no_run
 use imessage_database::tables::messages::{Message, models::BubbleComponent};
@@ -40,15 +40,15 @@ fn describe(message: &Message) {
 }
 ```
 
-The `components` of a fully unsent message are now exactly one `BubbleComponent::Retracted` for each part, including when the row has no body. `text` and `balloon_bundle_id` still report what the row holds. Do not display either for a fully unsent message.
+In `components`, expect one `BubbleComponent::Retracted` per unsent part and nothing else, even on a row without a body. You can still read `text` and `balloon_bundle_id` from the row. Never display either for a fully unsent message.
 
 ## Partly unsent messages with an unreadable body
 
-When the body of a partly unsent message cannot be read and plain text survives, `components` holds that text and no `Retracted` entries. In 5.0, a row with an edit date held only `Retracted` entries. Read `edited_parts` to find which parts were unsent.
+If you can recover only the plain text of a partly unsent message, you’ll find that text in `components` without any `Retracted` entries. In 5.0, you’d get only `Retracted` entries for a row with an edit date. To identify the unsent parts in 6.0, read `edited_parts`.
 
 ## Struct literals
 
-Add `unsupported_handles` to `EditedMessage` literals, and `unsend_failed` to `EditedMessagePart` literals:
+Add `unsupported_handles` to `EditedMessage` literals and `unsend_failed` to `EditedMessagePart` literals.
 
 ```rust,no_run
 use imessage_database::message_types::edited::{EditStatus, EditedMessage, EditedMessagePart};
@@ -65,6 +65,6 @@ fn unsent_part() -> EditedMessage {
 }
 ```
 
-`unsupported_handles` lists the recipients whose devices do not support editing and unsending. `unsend_failed` is `true` for a part whose unsend was not delivered.
+Read `unsupported_handles` for the handle IDs of recipients who can’t edit or unsend messages on their devices. Check `unsend_failed` on each part. Expect `true` for an undelivered unsend request.
 
 [Back to the migration guide](README.md).
