@@ -424,19 +424,20 @@ mod row_tests {
         },
     };
 
+    fn fixture(name: &str) -> Vec<u8> {
+        fs::read(format!("../imessage-database/test_data/typedstream/{name}")).unwrap()
+    }
+
     /// Result columns and `attributedBody` for content left on a row after every
     /// part was unsent; the first entry leaves nothing.
     fn leftovers() -> [(&'static str, Option<Vec<u8>>); 5] {
-        let fixture = |name| {
-            Some(fs::read(format!("../imessage-database/test_data/typedstream/{name}")).unwrap())
-        };
         let url = "'com.apple.messages.URLBalloonProvider' AS balloon_bundle_id";
         [
             ("NULL AS text", None),
             ("'Unsent text' AS text", None),
-            (url, fixture("Blank")),
-            (url, fixture("AttributedBodyTextOnly")),
-            ("NULL AS text", fixture("AttributedBodyTextOnly")),
+            (url, Some(fixture("Blank"))),
+            (url, Some(fixture("AttributedBodyTextOnly"))),
+            ("NULL AS text", Some(fixture("AttributedBodyTextOnly"))),
         ]
     }
 
@@ -446,17 +447,25 @@ mod row_tests {
         let txt = TXT::new(&config).unwrap();
         let html = HTML::new(&config).unwrap();
         let summary = unsent_summary(2, &[0]);
+        let unreadable = vec![0, 1, 2];
+        // Without a valid header, only the legacy parser can read the body.
+        let mut damaged = fixture("AttributedBodyTextOnly");
+        damaged[0] = 0;
 
         for (date_edited, elapsed) in [
             (0, ""),
             (SAMPLE_DATE_LATER, " 1 hour, 49 seconds after sending"),
         ] {
-            for (text, expected) in [
-                ("'Remaining text'", "Remaining text".to_string()),
-                ("NULL", format!("You unsent this message part{elapsed}!")),
+            let unsent = format!("You unsent this message part{elapsed}!");
+            for (text, body, expected) in [
+                ("'Remaining text'", &unreadable, "Remaining text"),
+                ("NULL", &unreadable, &unsent),
+                ("''", &unreadable, &unsent),
+                ("NULL", &damaged, "Noter test"),
+                ("''", &damaged, "Noter test"),
             ] {
                 let columns = format!("{date_edited} AS date_edited, {text} AS text");
-                let message = read_row(&config, &columns, Some(&[0, 1, 2]), &summary);
+                let message = read_row(&config, &columns, Some(body), &summary);
                 assert!(!message.is_announcement());
 
                 assert_eq!(
@@ -470,6 +479,32 @@ mod row_tests {
                     1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unedited_row_with_empty_text_renders_its_damaged_body() {
+        let config = config(ExportType::Txt);
+        let txt = TXT::new(&config).unwrap();
+        let html = HTML::new(&config).unwrap();
+        // Without a valid header, only the legacy parser can read the body.
+        let mut damaged = fixture("AttributedBodyTextOnly");
+        damaged[0] = 0;
+
+        for text in ["NULL", "''"] {
+            let columns = format!("{text} AS text");
+            let message = read_row(&config, &columns, Some(&damaged), &unsent_summary(1, &[]));
+            assert!(!message.is_edited());
+
+            assert_eq!(
+                render(&txt, &message),
+                "May 17, 2022  5:29:42 PM\nMe\nNoter test\n\n",
+                "{text}"
+            );
+            assert!(
+                render(&html, &message).contains("<span class=\"bubble\">Noter test</span>"),
+                "{text}"
+            );
         }
     }
 

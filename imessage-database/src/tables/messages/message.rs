@@ -626,6 +626,10 @@ impl Message {
         let mut lacks_content = false;
 
         if let Some(body) = attributed_body {
+            // An empty column is not recovered text: with it in place of `None`,
+            // the legacy parser below would never run.
+            let plain_text = || self.text.clone().filter(|text| !text.is_empty());
+
             // Attempt to deserialize the typedstream data
             let mut typedstream = TypedStreamDeserializer::new(body);
             match parse_body_typedstream(typedstream.iter_root().ok(), self.edited_parts.as_ref()) {
@@ -642,7 +646,7 @@ impl Message {
                             .iter()
                             .all(|part| matches!(part, BubbleComponent::Retracted));
                     if lacks_content && text.as_deref().is_none_or(str::is_empty) {
-                        text = self.text.clone().or(text);
+                        text = plain_text().or(text);
                     }
 
                     // Single-link messages can render as URL previews even
@@ -672,7 +676,7 @@ impl Message {
                 }
                 None => {
                     // Typedstream failed entirely; try self.text before legacy parser
-                    text = self.text.clone();
+                    text = plain_text();
                 }
             }
 
@@ -804,28 +808,31 @@ impl Message {
         self.expressive_send_style_id.is_some()
     }
 
-    /// `true` when the message has a [URL preview](crate::message_types::url).
+    /// `true` when the message has a [URL preview](crate::message_types::url),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_url(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::URL))
+        matches!(self.custom_balloon(), Some(CustomBalloon::URL))
     }
 
-    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage).
+    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_handwriting(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Handwriting))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Handwriting))
     }
 
-    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message.
+    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message,
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_digital_touch(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::DigitalTouch))
+        matches!(self.custom_balloon(), Some(CustomBalloon::DigitalTouch))
     }
 
-    /// `true` when the message is a [`Poll`].
+    /// `true` when the message is a [`Poll`], [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_poll(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Polls))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Polls))
     }
 
     /// `true` when the message is a [`PollVote`](crate::message_types::polls::PollVote).
@@ -834,10 +841,10 @@ impl Message {
         self.associated_message_type == Some(4000)
     }
 
-    /// `true` when the message adds or updates poll options.
+    /// `true` when the message adds or updates poll options, edited or not.
     #[must_use]
     pub fn is_poll_update(&self) -> bool {
-        matches!(self.variant(), Variant::PollUpdate)
+        matches!(self.get_app_variant(), Some(Variant::PollUpdate))
     }
 
     /// `true` when the message has [edited or unsent](crate::message_types::edited) parts:
@@ -915,15 +922,18 @@ impl Message {
     }
 
     /// `true` when the message was sent by the database owner.
+    ///
+    /// For a shared location (`item_type` 4), treat a `NULL`
+    /// [`share_direction`](Self::share_direction) as `0`, as in
+    /// [`shared_location_kind`](Self::shared_location_kind).
     #[must_use]
     pub fn is_from_me(&self) -> bool {
         // Share direction and other handle are only populated for shared location messages,
         // so this check is only necessary for those
         if self.item_type == 4
-            && let (Some(other_handle), Some(share_direction)) =
-                (self.other_handle, self.share_direction)
+            && let Some(other_handle) = self.other_handle
         {
-            self.is_from_me || other_handle != 0 && share_direction == 0
+            self.is_from_me || other_handle != 0 && self.share_direction.unwrap_or(0) == 0
         } else {
             self.is_from_me
         }
@@ -1276,6 +1286,10 @@ impl Message {
 
     // MARK: Variant
     /// Classify the message using its associated-message fields and app balloon bundle ID.
+    ///
+    /// Every message with [edited or unsent](Self::is_edited) parts is
+    /// [`Variant::Edited`]; read its app balloon with
+    /// [`custom_balloon`](Self::custom_balloon).
     #[must_use]
     pub fn variant(&'_ self) -> Variant<'_> {
         // Edited messages expose their original type through `edited_parts`.
@@ -1308,9 +1322,37 @@ impl Message {
         Variant::Normal
     }
 
-    /// Classify app-message variants from the balloon bundle ID.
+    /// Return the app balloon of the message, whatever its edit state.
+    ///
+    /// For a message with [edited or unsent](Self::is_edited) parts,
+    /// [`variant`](Self::variant) is [`Variant::Edited`] and does not name the
+    /// balloon. Such a message has one only if its
+    /// [`components`](Self::components) include [`BubbleComponent::App`]: after
+    /// every part is unsent, the bundle ID left on the row is not content.
+    ///
+    /// Return `None` for a poll vote or [poll update](Self::is_poll_update):
+    /// both belong to the original poll.
+    #[must_use]
+    pub fn custom_balloon(&self) -> Option<CustomBalloon<'_>> {
+        match self.get_app_variant()? {
+            Variant::App(balloon) => Some(balloon),
+            _ => None,
+        }
+    }
+
+    /// Classify app-message variants from the balloon bundle ID, whatever the
+    /// edit state of the message.
     #[must_use]
     fn get_app_variant(&self) -> Option<Variant<'_>> {
+        // Any other type is a tapback, a poll vote, or unknown, whatever its bundle ID.
+        if !matches!(self.associated_message_type, Some(0 | 2 | 3)) {
+            return None;
+        }
+        // The bundle ID stays on the row after the app content is unsent.
+        if self.is_edited() && !self.components.contains(&BubbleComponent::App) {
+            return None;
+        }
+
         let bundle_id = parse_balloon_bundle_id(self.balloon_bundle_id.as_deref())?;
         let custom = match bundle_id {
             "com.apple.messages.URLBalloonProvider" => CustomBalloon::URL,
@@ -1375,6 +1417,13 @@ impl Message {
     /// A [fully unsent](Self::is_fully_unsent) message is an announcement only
     /// if its [`subject`](Self::subject) is absent or empty: Messages still
     /// displays the subject after every part is unsent.
+    ///
+    /// An event that we do not recognize is an [`Announcement::UnknownEvent`]
+    /// only if the row has nothing else to display: no subject and no body
+    /// [`components`](Self::components). Otherwise, return `None`: the codes can
+    /// belong to a new kind of message, and an announcement would replace its
+    /// content. Attachments do not count by themselves, because they are
+    /// displayed through the components that refer to them.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
@@ -1407,7 +1456,9 @@ impl Message {
             0..=6 => return None,
             other => UnknownEvent::ItemType(other),
         };
-        Some(Announcement::UnknownEvent(unknown))
+        let is_empty =
+            self.subject.as_deref().is_none_or(str::is_empty) && self.components.is_empty();
+        is_empty.then_some(Announcement::UnknownEvent(unknown))
     }
 
     /// Parse the message service.
@@ -1688,6 +1739,30 @@ mod shared_location_tests {
             location(1, None).shared_location_kind(),
             Some(SharedLocation::Stopped)
         );
+    }
+
+    #[test]
+    fn null_direction_has_the_same_sender_as_zero() {
+        for (other_handle, is_from_me) in [(None, false), (Some(0), false), (Some(7), true)] {
+            for direction in [None, Some(0)] {
+                let mut message = location(0, direction);
+                message.other_handle = other_handle;
+                assert_eq!(
+                    message.is_from_me(),
+                    is_from_me,
+                    "{other_handle:?}, {direction:?}"
+                );
+            }
+        }
+
+        let mut received = location(0, Some(1));
+        received.other_handle = Some(7);
+        assert!(!received.is_from_me());
+
+        let mut other_type = location(0, None);
+        other_type.other_handle = Some(7);
+        other_type.item_type = 0;
+        assert!(!other_type.is_from_me());
     }
 
     #[test]

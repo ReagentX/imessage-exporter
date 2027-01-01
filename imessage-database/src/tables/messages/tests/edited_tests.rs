@@ -172,7 +172,7 @@ mod summary_tests {
         message_types::{
             edited::EditStatus,
             text_effects::text_effect::TextEffect,
-            variants::{Announcement, Variant},
+            variants::{Announcement, CustomBalloon, Variant},
         },
         tables::messages::{
             Message,
@@ -287,6 +287,82 @@ mod summary_tests {
         ));
     }
 
+    /// Parse an app message with two body parts, unsent at the indexes in `unsent`.
+    fn app_message(bundle_id: &str, date_edited: i64, unsent: &[i64]) -> Message {
+        let body = fs::read("test_data/typedstream/AppMessage").unwrap();
+        let mut msg = Message::blank();
+        msg.associated_message_type = Some(0);
+        msg.balloon_bundle_id = Some(bundle_id.to_string());
+        msg.date_edited = date_edited;
+        msg.parse_body(Some(&body), Some(&to_bytes(summary(2, unsent))), true);
+        msg
+    }
+
+    const URL: &str = "com.apple.messages.URLBalloonProvider";
+    const HANDWRITING: &str = "com.apple.Handwriting.HandwritingProvider";
+    const DIGITAL_TOUCH: &str = "com.apple.DigitalTouchBalloonProvider";
+    const POLLS: &str = "com.apple.messages.Polls";
+
+    #[test]
+    fn edited_app_message_keeps_its_balloon() {
+        // The first message is not edited.
+        for (date_edited, unsent) in [(0, &[][..]), (1, &[]), (0, &[0]), (1, &[0])] {
+            for (bundle_id, balloon) in [
+                (URL, CustomBalloon::URL),
+                (HANDWRITING, CustomBalloon::Handwriting),
+                (DIGITAL_TOUCH, CustomBalloon::DigitalTouch),
+                (POLLS, CustomBalloon::Polls),
+                ("com.app", CustomBalloon::Application("com.app")),
+            ] {
+                let msg = app_message(bundle_id, date_edited, unsent);
+                assert_eq!(msg.components, [BubbleComponent::App]);
+                assert_eq!(msg.custom_balloon(), Some(balloon));
+                assert_eq!(msg.is_url(), bundle_id == URL);
+                assert_eq!(msg.is_handwriting(), bundle_id == HANDWRITING);
+                assert_eq!(msg.is_digital_touch(), bundle_id == DIGITAL_TOUCH);
+                assert_eq!(msg.is_poll(), bundle_id == POLLS);
+                assert!(!msg.is_poll_update());
+
+                let is_edited = date_edited != 0 || !unsent.is_empty();
+                assert_eq!(msg.is_edited(), is_edited);
+                assert_eq!(msg.variant() == Variant::Edited, is_edited);
+            }
+        }
+    }
+
+    #[test]
+    fn edited_poll_votes_and_updates_are_not_polls() {
+        for (date_edited, unsent) in [(0, &[][..]), (1, &[]), (0, &[0]), (1, &[0])] {
+            let mut msg = app_message(POLLS, date_edited, unsent);
+            msg.associated_message_guid = Some("original poll".to_string());
+            assert!(msg.is_poll_update());
+            assert!(!msg.is_poll());
+            assert_eq!(msg.custom_balloon(), None);
+
+            msg.associated_message_type = Some(4000);
+            assert!(msg.is_poll_vote());
+            assert!(!msg.is_poll_update());
+            assert!(!msg.is_poll());
+            assert_eq!(msg.custom_balloon(), None);
+        }
+    }
+
+    #[test]
+    fn fully_unsent_app_message_has_no_balloon() {
+        for date_edited in [0, 1] {
+            for bundle_id in [URL, HANDWRITING, DIGITAL_TOUCH, POLLS, "com.app"] {
+                let msg = app_message(bundle_id, date_edited, &[0, 1]);
+                assert_eq!(
+                    msg.components,
+                    [BubbleComponent::Retracted, BubbleComponent::Retracted]
+                );
+                assert_eq!(msg.custom_balloon(), None);
+                assert!(!msg.is_url() && !msg.is_handwriting());
+                assert!(!msg.is_digital_touch() && !msg.is_poll());
+            }
+        }
+    }
+
     #[test]
     fn undated_key_bytes_inside_a_value() {
         let mut dict = summary(1, &[]);
@@ -387,6 +463,37 @@ mod summary_tests {
 
                 assert_eq!(msg.text.as_deref(), text);
                 assert_eq!(msg.components, [BubbleComponent::Retracted]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_text_does_not_prevent_legacy_recovery() {
+        // Without a valid header, only the legacy parser can read the body.
+        let mut damaged = fs::read("test_data/typedstream/AttributedBodyTextOnly").unwrap();
+        damaged[0] = 0;
+
+        for (date_edited, unsent) in [(0, &[0][..]), (0, &[]), (1, &[0])] {
+            let summary = to_bytes(summary(2, unsent));
+            for row_text in [None, Some("")] {
+                for (body, recovered) in [(&damaged[..], Some("Noter test")), (&[0, 1, 2], None)] {
+                    let mut msg = Message::blank();
+                    msg.date_edited = date_edited;
+                    msg.text = row_text.map(Into::into);
+                    msg.parse_body(Some(body), Some(&summary), false);
+
+                    assert_eq!(msg.text.as_deref(), recovered.or(row_text));
+                    let expected = match recovered {
+                        Some(text) => vec![BubbleComponent::Run(vec![AttributedRange::text(
+                            0,
+                            text.len(),
+                            vec![TextEffect::Default],
+                        )])],
+                        None if unsent.is_empty() => vec![],
+                        None => vec![BubbleComponent::Retracted],
+                    };
+                    assert_eq!(msg.components, expected, "{date_edited}, {unsent:?}");
+                }
             }
         }
     }

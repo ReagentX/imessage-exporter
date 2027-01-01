@@ -414,14 +414,14 @@ where
 mod tests {
     use std::{
         collections::BTreeSet,
-        fs::{File, metadata, read_dir, read_to_string},
+        fs::{File, metadata, read, read_dir, read_to_string},
         io::{BufWriter, Write},
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
 
     use imessage_database::{
-        rusqlite::Connection,
+        rusqlite::{Connection, params},
         tables::{chat::Chat, messages::Message},
     };
 
@@ -431,7 +431,8 @@ mod tests {
         exporters::shared::{
             driver::{MessageWriter, get_or_create_file_for, run_export},
             test_support::{
-                ORDINARY, PERSON, SERVICES, TRANSCRIPT, insert_message, transcript_config,
+                ORDINARY, PERSON, SAMPLE_DATE_LATER, SERVICES, TRANSCRIPT, insert_message,
+                transcript_config, unsent_summary,
             },
         },
     };
@@ -782,6 +783,187 @@ Call me
         ]
         .concat();
         assert_eq!(read_chat(&config, ORDINARY), expected);
+    }
+
+    /// Three unknown events, each with nothing else on the row, then with only
+    /// a subject, only text, and only an attachment.
+    #[test]
+    fn unknown_events_with_content_export_as_messages() {
+        let events = [
+            ("item_type = 9", "Unknown event (item_type 9)."),
+            (
+                "item_type = 3, group_action_type = 8",
+                "Unknown group event (item_type 3, group_action_type 8).",
+            ),
+            (
+                "item_type = 4, share_status = 2",
+                "Unknown location sharing event (share_status 2, share_direction 0).",
+            ),
+        ];
+        let contents = [
+            ("text = NULL", None),
+            ("text = NULL, subject = 'A subject'", Some("A subject")),
+            ("text = 'Some text'", Some("Some text")),
+            ("text = '\u{FFFC}'", Some("/photos/photo.jpg")),
+        ];
+        let insert = |db: &Connection| {
+            db.execute_batch(
+                "INSERT INTO attachment (ROWID, guid, original_guid, filename, mime_type)
+                 VALUES (100, 'photo', 'photo', '/photos/photo.jpg', 'image/jpeg');",
+            )
+            .unwrap();
+            let mut rowid = 0;
+            for (event, _) in events {
+                for (content, _) in contents {
+                    rowid += 1;
+                    insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                    db.execute_batch(&format!(
+                        "UPDATE message SET {event}, {content} WHERE ROWID = {rowid};"
+                    ))
+                    .unwrap();
+                }
+                db.execute(
+                    "INSERT INTO message_attachment_join (message_id, attachment_id)
+                     VALUES (?1, 100)",
+                    [rowid],
+                )
+                .unwrap();
+            }
+        };
+
+        let mut expected = String::new();
+        let mut minute = 29;
+        for (_, announcement) in events {
+            for (_, content) in contents {
+                minute += 1;
+                expected.push_str(&format!("May 17, 2022  5:{minute}:42 PM"));
+                expected.push_str(&match content {
+                    None => format!(" {announcement}\n\n"),
+                    Some(content) => format!("\nJane Doe\n{content}\n\n"),
+                });
+            }
+        }
+        let config = export_transcript(ExportType::Txt, insert);
+        assert_eq!(read_chat(&config, ORDINARY), expected);
+
+        let config = export_transcript(ExportType::Html, insert);
+        let actual = read_chat(&config, ORDINARY);
+        for (_, announcement) in events {
+            assert_eq!(actual.matches(announcement).count(), 1, "{announcement}");
+        }
+        for (content, count) in [
+            ("<div class=\"announcement\">", 3),
+            ("<div class=\"message\">", 9),
+            ("<span class=\"subject\">A subject</span>", 3),
+            ("<span class=\"bubble\">Some text</span>", 3),
+            ("<img src=\"/photos/photo.jpg\"", 3),
+        ] {
+            assert_eq!(actual.matches(content).count(), count, "{content}");
+        }
+    }
+
+    #[test]
+    fn shared_location_without_a_direction_names_the_same_sender_as_zero() {
+        let insert = |db: &Connection| {
+            for (rowid, direction) in [(1, Some(0)), (2, None), (3, Some(1))] {
+                insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                db.execute(
+                    "UPDATE message SET text = NULL, item_type = 4, other_handle = ?2,
+                         share_direction = ?3
+                     WHERE ROWID = ?1",
+                    params![rowid, PERSON, direction],
+                )
+                .unwrap();
+            }
+        };
+
+        let config = export_transcript(ExportType::Txt, insert);
+        assert_eq!(
+            read_chat(&config, ORDINARY),
+            "May 17, 2022  5:30:42 PM
+Me
+Started sharing location!
+
+May 17, 2022  5:31:42 PM
+Me
+Started sharing location!
+
+May 17, 2022  5:32:42 PM
+Jane Doe
+Started sharing location!
+
+"
+        );
+
+        let config = export_transcript(ExportType::Html, insert);
+        let actual = read_chat(&config, ORDINARY);
+        for (content, count) in [
+            ("<div class=\"sent iMessage\">", 2),
+            ("<span class=\"sender\">Me</span>", 2),
+            ("<div class=\"received\">", 1),
+            ("<span class=\"sender\">Jane Doe</span>", 1),
+            ("Started sharing location!", 3),
+        ] {
+            assert_eq!(actual.matches(content).count(), count, "{content}");
+        }
+    }
+
+    /// A poll, an update to it, and a vote are exported as one message, with the
+    /// same edit on all three rows or none.
+    #[test]
+    fn edited_polls_export_once_with_their_votes() {
+        let fixture =
+            |path| read(format!("../imessage-database/test_data/{path}")).expect("fixture exists");
+        let body = fixture("typedstream/AppMessage");
+        let poll = fixture("app_message/PollCreate.plist");
+        let vote = fixture("app_message/PollVote.plist");
+        let one_of_two_unsent = Some(unsent_summary(2, &[0]));
+
+        let mut unedited = None;
+        for (date_edited, summary) in [
+            (0, None),
+            (SAMPLE_DATE_LATER, None),
+            (0, one_of_two_unsent.clone()),
+            (SAMPLE_DATE_LATER, one_of_two_unsent),
+        ] {
+            let insert = |db: &Connection| {
+                for (rowid, associated_type, target, payload) in [
+                    (1, 0, None, &poll),
+                    (2, 2, Some("guid-1"), &poll),
+                    (3, 4000, Some("guid-1"), &vote),
+                ] {
+                    insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                    db.execute(
+                        "UPDATE message SET text = NULL, date_edited = ?2,
+                             message_summary_info = ?3, associated_message_type = ?4,
+                             associated_message_guid = ?5, payload_data = ?6,
+                             attributedBody = ?7,
+                             balloon_bundle_id = 'com.apple.messages.Polls'
+                         WHERE ROWID = ?1",
+                        params![
+                            rowid,
+                            date_edited,
+                            summary,
+                            associated_type,
+                            target,
+                            payload,
+                            body
+                        ],
+                    )
+                    .unwrap();
+                }
+            };
+
+            let actual = [ExportType::Txt, ExportType::Html]
+                .map(|export_type| read_chat(&export_transcript(export_type, insert), ORDINARY));
+            assert_eq!(
+                actual[0],
+                "May 17, 2022  5:30:42 PM\nJane Doe\n- Option 1 (0)\n- Option 2 (1)\n  - +12223334444\n- Option 3 (0)\n- Option 4 (0)\n\n"
+            );
+            assert_eq!(actual[1].matches("<div class=\"message\">").count(), 1);
+            assert_eq!(actual[1].matches("<div class=\"app\">").count(), 1);
+            assert_eq!(&actual, unedited.get_or_insert_with(|| actual.clone()));
+        }
     }
 
     #[test]
