@@ -192,9 +192,9 @@ pub trait MessageWriter<'a>: MessageFormatter<'a> {
     fn state_mut(&mut self) -> &mut ExportState;
 
     /// Write a per-file header. Called once for the orphaned file at the
-    /// start of [`run_export`] and once when each chat file is first opened
-    /// (skipped if the file already exists on disk, to avoid duplicate
-    /// headers on group-name collisions). Return `Ok(())` to emit nothing.
+    /// start of [`run_export`] and once for each chat file the export creates,
+    /// but not for a chat file that already exists. Return `Ok(())` to emit
+    /// nothing.
     fn write_file_header(file: &mut BufWriter<File>) -> Result<(), RuntimeError>;
 
     /// Write a per-file footer. Called for every cached chat file and the
@@ -252,8 +252,9 @@ where
                 None => {
                     let name = config.filename(chatroom);
                     let path = config.options.export_path.join(&name);
-                    // If the file already exists, don't write the headers again.
-                    // This can happen if we export to the same directory twice.
+                    // A file that already exists may have a header, so don't write
+                    // another. This is rare: we refuse to export to a directory
+                    // that contains files of the same type.
                     let file_exists = path.exists();
                     let mut file = open_for_append(&path)?;
                     let name = match state.canonical.entry(FileId::of(&path)) {
@@ -734,6 +735,19 @@ mod tests {
     fn can_identify_an_unresolvable_file_by_its_path() {
         let path = unique_test_dir("unresolvable").join("missing.txt");
         assert!(FileId::of(&path) == FileId::Path(path));
+    }
+
+    /// Hard links share an inode, but each one has its own canonical path.
+    #[test]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn can_identify_hard_links_as_one_file() {
+        use std::fs::hard_link;
+
+        let dir = unique_test_dir("hard-links");
+        let (first, second) = (dir.join("first.txt"), dir.join("second.txt"));
+        File::create(&first).unwrap();
+        hard_link(&first, &second).unwrap();
+        assert!(FileId::of(&first) == FileId::of(&second));
     }
 
     #[test]
