@@ -139,13 +139,14 @@ pub(crate) fn transcript_config(
     config
 }
 
-/// Insert a message into `chat` from `handle`, or from the local user for handle
-/// `0`, dated `rowid` minutes after `SAMPLE_DATE`. Store `code` under `tsmt` in a
-/// binary `message_summary_info` plist, or no summary for `None`.
+/// Insert a message into `chat`, or into no chat for `None`, from `handle`, or
+/// from the local user for handle `0`, dated `rowid` minutes after `SAMPLE_DATE`.
+/// Store `code` under `tsmt` in a binary `message_summary_info` plist, or no
+/// summary for `None`.
 pub(crate) fn insert_message(
     db: &Connection,
     rowid: i32,
-    chat: i32,
+    chat: impl Into<Option<i32>>,
     handle: i32,
     text: &str,
     code: Option<i64>,
@@ -172,11 +173,13 @@ pub(crate) fn insert_message(
         ],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?1, ?2)",
-        [chat, rowid],
-    )
-    .unwrap();
+    if let Some(chat) = chat.into() {
+        db.execute(
+            "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?1, ?2)",
+            [chat, rowid],
+        )
+        .unwrap();
+    }
 }
 
 /// Build an export file for rendering `attachment` after a copy to `relative`
