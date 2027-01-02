@@ -26,6 +26,7 @@ use crate::{
             reply::{build_replies, build_tapbacks},
             tapback::resolve_tapback,
             time::message_time,
+            transcript::sender_line,
         },
     },
 };
@@ -39,7 +40,10 @@ use imessage_database::{
         attachment::{Attachment, MediaType},
         messages::{
             Message,
-            models::{AttachmentMeta, AttributedRange, BubbleComponent, SharedLocation},
+            models::{
+                AttachmentMeta, AttributedRange, BubbleComponent, ConversationAVMode,
+                SharedLocation,
+            },
         },
     },
 };
@@ -182,8 +186,18 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         }
     }
 
-    fn format_shareplay(&self) -> &'static str {
-        "<hr>SharePlay Message Ended"
+    fn format_transcript_introduction(&self, name: &str, out: &mut String) {
+        let kind = AnnouncementBody::TranscriptIntroduction { name };
+        out.push('\n');
+        render_template_into(&AnnouncementInnerVM { kind }, out);
+        out.push('\n');
+    }
+
+    fn format_shareplay(&self, msg: &Message) -> &'static str {
+        match msg.conversation_av_mode {
+            Some(ConversationAVMode::AVLess) => "<hr>SharePlay Message Ended",
+            _ => "<hr>FaceTime Call Ended",
+        }
     }
 
     fn format_shared_location(&self, kind: SharedLocation) -> &'static str {
@@ -313,7 +327,6 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         resolver: &mut AttachmentResolver,
     ) -> <Self as PartBodyBuilder>::Body {
         let text = message.text.as_deref().unwrap_or_default();
-        let is_translated = self.config.is_translated(message);
 
         // Does this run carry an inline-rendered attachment? Apple's
         // `emoji_image` hint is the signal.
@@ -324,7 +337,7 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         // Inline path: text interleaved with glyph-sized static stickers in a
         // single bubble. Suppressed for translated messages so a translated
         // bubble and an inline sticker don't render side by side incoherently.
-        if has_inline_sticker && !is_translated {
+        if has_inline_sticker && !message.has_translation {
             let segments = self.interleave_segments(text, ranges, message, attachments, resolver);
             return PartBody::InlineBubble {
                 // Patched with the per-message jumbomoji class by the caller.
@@ -341,7 +354,7 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
         // lost. (A sticker-only translated run has no text to preserve and falls
         // through to the block path).
         let has_text = ranges.iter().any(|range| range.attachment.is_none());
-        if has_inline_sticker && is_translated && has_text {
+        if has_inline_sticker && message.has_translation && has_text {
             let original = inline_segments_to_html(self.interleave_segments(
                 text,
                 ranges,
@@ -429,16 +442,12 @@ impl<'a> MessageFormatter<'a> for HTML<'a> {
             date,
             read_after,
             reply_anchor,
-            sender: self.config.who(
-                message.handle_id,
-                message.is_from_me(),
-                &message.destination_caller_id,
-            ),
+            sender: sender_line(message, self.config),
             is_deleted: message.is_deleted(),
             subject: message.subject.as_deref(),
             shareplay: message
                 .is_shareplay()
-                .then(|| Html::trust(self.format_shareplay())),
+                .then(|| Html::trust(self.format_shareplay(message))),
             shared_location: message
                 .shared_location_kind()
                 .map(|kind| Html::trust(self.format_shared_location(kind))),

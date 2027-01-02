@@ -6,7 +6,7 @@ use imessage_database::{
         digital_touch::DigitalTouchMessage,
         handwriting::HandwrittenMessage,
         url::URLMessage,
-        variants::{BalloonProvider, CustomBalloon, URLOverride, Variant},
+        variants::{BalloonProvider, CustomBalloon, URLOverride},
     },
     tables::{attachment::Attachment, messages::Message, table::FITNESS_RECEIVER},
     util::{bundle_id::parse_balloon_bundle_id, dates::format, plist::parse_ns_keyed_archiver},
@@ -29,7 +29,7 @@ pub fn dispatch_app_balloon<F: BalloonFormatter>(
     config: &Config,
 ) -> Result<String, RuntimeError> {
     // First, determine if is a balloon message; if it is not, bail out early
-    let Variant::App(balloon) = message.variant() else {
+    let Some(balloon) = message.custom_balloon() else {
         return Err(PlistParseError::WrongMessageType.into());
     };
 
@@ -222,5 +222,152 @@ mod tests {
         message.text = None;
 
         assert!(format_url_balloon(&formatter, &message, Err(PlistParseError::NoPayload)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use std::fs;
+
+    use imessage_database::{rusqlite::params, tables::messages::Message};
+
+    use crate::{
+        HTML, TXT,
+        app::export_type::ExportType,
+        exporters::shared::test_support::{
+            ORDINARY, PERSON, SAMPLE_DATE, SAMPLE_DATE_LATER, insert_message, render,
+            transcript_config, unsent_summary,
+        },
+    };
+
+    /// Bundle ID, `payload_data` fixture, and some text of the TXT export for
+    /// each kind of balloon. A URL with no payload is displayed as its text.
+    const BALLOONS: [(&str, Option<&str>, &str); 12] = [
+        (
+            "com.apple.messages.URLBalloonProvider",
+            Some("url_message/URL.plist"),
+            "https://chrissardegna.com/\nChristopher Sardegna\n\n",
+        ),
+        (
+            "com.apple.messages.URLBalloonProvider",
+            None,
+            "https://twitter.com/xxxxxxxxx/status/0000223300009216128\n\n",
+        ),
+        (
+            "com.apple.Handwriting.HandwritingProvider",
+            Some("handwritten_message/hello.bin"),
+            "  **  ",
+        ),
+        (
+            "com.apple.DigitalTouchBalloonProvider",
+            Some("digital_touch_message/kiss.bin"),
+            "Digital Touch Kiss (1 kiss)\n\n",
+        ),
+        (
+            "com.apple.PassbookUIService.PeerPaymentMessagesExtension",
+            Some("app_message/ApplePayRecurring.plist"),
+            "Sending you $1 weekly starting Nov 18, 2023\n\n",
+        ),
+        (
+            "com.apple.ActivityMessagesApp.MessagesExtension",
+            Some("app_message/Game.plist"),
+            "GamePigeon message: Dots & Boxes\n\n",
+        ),
+        (
+            "com.apple.mobileslideshow.PhotosMessagesApp",
+            Some("app_message/Slideshow.plist"),
+            "Photo album: Home - 37 Photos",
+        ),
+        (
+            "com.apple.SafetyMonitorApp.SafetyMonitorMessages",
+            Some("app_message/CheckinTimer.plist"),
+            "Check\u{a0}In: Timer Started\n",
+        ),
+        (
+            "com.apple.findmy.FindMyMessagesApp",
+            Some("app_message/FindMy.plist"),
+            "Find My: Started Sharing Location\n\n",
+        ),
+        (
+            "com.apple.messages.Polls",
+            Some("app_message/PollCreate.plist"),
+            "- Option 1 (0)\n- Option 2 (0)\n- Option 3 (0)\n- Option 4 (0)\n\n",
+        ),
+        (
+            "com.apple.icloud.apps.messages.business.extension",
+            Some("app_message/BusinessQuickReply.plist"),
+            "Choose an option\n- Yes\n- No\n\n",
+        ),
+        (
+            "com.contextoptional.OpenTable.Messages",
+            Some("app_message/OpenTableInvited.plist"),
+            "OpenTable message:\nRusty Grill - Boise\n",
+        ),
+    ];
+
+    fn fixture(path: &str) -> Vec<u8> {
+        fs::read(format!("../imessage-database/test_data/{path}")).unwrap()
+    }
+
+    #[test]
+    fn edited_app_messages_render_like_unedited_ones() {
+        let one_of_two_unsent = Some(unsent_summary(2, &[0]));
+        // The first state is an unedited message.
+        let edits = [
+            (0, None),
+            (SAMPLE_DATE_LATER, None),
+            (
+                SAMPLE_DATE_LATER,
+                Some(fixture("edited_message/Edited.plist")),
+            ),
+            (0, one_of_two_unsent.clone()),
+            (SAMPLE_DATE_LATER, one_of_two_unsent),
+        ];
+        let body = fixture("typedstream/URLMessage");
+
+        for (bundle_id, payload, expected) in BALLOONS {
+            let payload = payload.map(fixture);
+            let config = transcript_config(ExportType::Txt, "Jane Doe", |db| {
+                for (rowid, (date_edited, summary)) in (1..).zip(&edits) {
+                    insert_message(db, rowid, ORDINARY, PERSON, "", None);
+                    db.execute(
+                        "UPDATE message SET text = NULL, date = ?2, date_edited = ?3,
+                             message_summary_info = ?4, balloon_bundle_id = ?5,
+                             payload_data = ?6, attributedBody = ?7
+                         WHERE ROWID = ?1",
+                        params![
+                            rowid,
+                            SAMPLE_DATE,
+                            date_edited,
+                            summary,
+                            bundle_id,
+                            payload,
+                            body
+                        ],
+                    )
+                    .unwrap();
+                }
+            });
+            let txt = TXT::new(&config).unwrap();
+            let html = HTML::new(&config).unwrap();
+
+            let mut unedited = None;
+            for (rowid, (date_edited, _)) in (1..).zip(&edits) {
+                let guid = format!("guid-{rowid}");
+                let source = &config.data_source;
+                let message = Message::from_guid(&guid, source.db(), &source.capabilities).unwrap();
+                assert_eq!(message.is_edited(), rowid > 1);
+
+                let actual = [render(&txt, &message), render(&html, &message)]
+                    .map(|rendered| rendered.replace(&guid, "guid"));
+                assert!(actual[0].contains(expected), "{}", actual[0]);
+                assert!(actual[1].contains("<div class=\"app\">"), "{}", actual[1]);
+                assert_eq!(
+                    &actual,
+                    unedited.get_or_insert_with(|| actual.clone()),
+                    "{bundle_id}, row {rowid}, edited {date_edited}"
+                );
+            }
+        }
     }
 }

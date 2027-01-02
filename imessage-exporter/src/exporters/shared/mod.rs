@@ -13,3 +13,4 @@ pub(crate) mod tapback;
 pub(crate) mod test_support;
 pub(crate) mod text;
 pub(crate) mod time;
+pub(crate) mod transcript;

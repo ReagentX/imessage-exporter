@@ -102,8 +102,16 @@ pub(crate) trait MessageFormatter<'a> {
     /// the same buffer that [`format_message_into`](Self::format_message_into)
     /// uses, so the per-message hot path doesn't allocate per call.
     fn format_announcement(&self, msg: &Message, out: &mut String);
-    /// Format a `SharePlay` message.
-    fn format_shareplay(&self) -> &'static str;
+    /// Render the introduction displayed before the first item of a shared
+    /// Emergency SOS transcript into `out`. `name` is the unescaped display
+    /// name of the person in the emergency.
+    fn format_transcript_introduction(&self, name: &str, out: &mut String);
+    /// Format a FaceTime or SharePlay row ([`Message::is_shareplay`]). Use
+    /// SharePlay only when [`conversation_av_mode`](Message::conversation_av_mode) is
+    /// [`AVLess`](imessage_database::tables::messages::models::ConversationAVMode::AVLess),
+    /// and FaceTime otherwise, including when the mode is absent, to match
+    /// the labels in Messages.
+    fn format_shareplay(&self, msg: &Message) -> &'static str;
     /// Format a legacy shared-location message.
     fn format_shared_location(&self, kind: SharedLocation) -> &'static str;
     /// Format an edited message by applying the edit's
@@ -239,8 +247,8 @@ pub(crate) trait PartBodyBuilder {
     /// escaping (if any) is required. Used by the dispatch on the fallback
     /// and translation paths before handing strings to the variant constructors.
     fn body_escape(&self, text: &str) -> String;
-    /// Surface the runtime [`Config`] so the dispatch can consult the translation
-    /// set and open a DB connection without taking config as a free parameter.
+    /// Surface the runtime [`Config`] so the dispatch can read a translation
+    /// from the database without taking config as a free parameter.
     fn config(&self) -> &Config;
 }
 

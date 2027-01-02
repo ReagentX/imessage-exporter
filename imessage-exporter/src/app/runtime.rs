@@ -32,7 +32,7 @@ use crate::{
     app::{
         compatibility::attachment_manager::AttachmentManagerMode, contacts::Name,
         data_source::DataSource, error::RuntimeError, export_type::ExportType, options::Options,
-        sanitizers::sanitize_filename,
+        read_ahead::read_ahead, sanitizers::sanitize_filename,
     },
     exporters::shared::driver::run_export,
 };
@@ -68,8 +68,6 @@ pub struct Config {
     pub real_participants: HashMap<i32, i32>,
     /// Tapback messages keyed by target message GUID and body component index.
     pub tapbacks: HashMap<String, HashMap<usize, Vec<Message>>>,
-    /// Message GUIDs with translation metadata.
-    pub translated_messages: HashSet<String>,
     /// Parsed application options.
     pub options: Options,
     /// Database and contact data source.
@@ -93,19 +91,13 @@ impl Config {
         }
     }
 
-    /// Whether `message` has a cached translation (and is therefore worth
-    /// querying the database for it).
-    pub fn is_translated(&self, message: &Message) -> bool {
-        self.translated_messages.contains(&message.guid)
-    }
-
-    /// The cached [`Translation`] for `message`, gated on [`Self::is_translated`]
+    /// The [`Translation`] for `message`, gated on [`Message::has_translation`]
     /// so untranslated messages never touch the database. A present-but-
     /// unparseable payload surfaces as a [`RuntimeError`] rather than being
     /// silently dropped, leaving the handling to the caller. The library's
     /// error is translated to [`RuntimeError`] at this boundary.
     pub fn translation_for(&self, message: &Message) -> Result<Option<Translation>, RuntimeError> {
-        if self.is_translated(message) {
+        if message.has_translation {
             Ok(message.get_translation(self.data_source.db())?)
         } else {
             Ok(None)
@@ -278,13 +270,18 @@ impl Config {
     pub fn new(options: Options) -> Result<Config, RuntimeError> {
         let data_source = DataSource::from(&options)?;
 
+        // Decrypting a backup already leaves its database in the file cache
+        if data_source.backup.is_none() {
+            let _ = read_ahead(options.get_db_path());
+        }
+
         eprintln!("Building cache...");
-        eprintln!("  [1/5] Caching chats...");
+        eprintln!("  [1/4] Caching chats...");
         let chatrooms = Chat::by_rowid(data_source.db())?;
 
         // Group handles before deduplicating chats. Compare chats by handle
         // groups, not by raw handle rows.
-        eprintln!("  [2/5] Caching participants...");
+        eprintln!("  [2/4] Caching participants...");
         let handles = Handle::load(data_source.db())?;
         let mut handle_groups = HandleGroups::from_rows(&handles);
         let participants = Handle::ids_by_rowid(handles);
@@ -296,7 +293,7 @@ impl Config {
             .contacts_index
             .build_participants_map(&participants, &real_participants);
 
-        eprintln!("  [3/5] Caching chatrooms...");
+        eprintln!("  [3/4] Caching chatrooms...");
         let chatroom_participants = ChatToHandle::participants_by_chat(data_source.db())?;
         let chat_handle_lookup = ChatToHandle::get_chat_lookup_map(data_source.db())?;
         let real_chatrooms = ChatToHandle::dedupe(
@@ -313,12 +310,8 @@ impl Config {
             &chatroom_participants,
         );
 
-        eprintln!("  [4/5] Caching tapbacks...");
+        eprintln!("  [4/4] Caching tapbacks...");
         let tapbacks = Message::tapbacks_by_target(data_source.db(), &data_source.capabilities)?;
-
-        eprintln!("  [5/5] Caching translations...");
-        // Missing translation metadata means no messages need translation lookup.
-        let translated_messages = Message::cache_translations(data_source.db()).unwrap_or_default();
         eprintln!("Cache built!");
 
         Ok(Config {
@@ -329,7 +322,6 @@ impl Config {
             real_participants,
             participants: participants_map,
             tapbacks,
-            translated_messages,
             options,
             data_source,
         })
@@ -720,7 +712,7 @@ impl Config {
     }
 
     /// Resolve a participant name from a handle ID.
-    fn resolve_participant(&self, handle_id: i32) -> Option<&Name> {
+    pub(crate) fn resolve_participant(&self, handle_id: i32) -> Option<&Name> {
         if let Some(internal_id) = self.real_participants.get(&handle_id) {
             return self.participants.get(internal_id);
         }
@@ -747,7 +739,6 @@ impl Config {
             participants: HashMap::new(),
             real_participants: HashMap::new(),
             tapbacks: HashMap::new(),
-            translated_messages: HashSet::new(),
             options,
             data_source,
         }
@@ -769,10 +760,12 @@ impl Config {
             is_read: false,
             item_type: 0,
             other_handle: None,
-            share_status: false,
+            share_status: 0,
             share_direction: None,
             group_title: None,
             group_action_type: 0,
+            message_action_type: None,
+            error: 0,
             associated_message_guid: None,
             associated_message_type: Some(i32::default()),
             balloon_bundle_id: None,
@@ -789,6 +782,9 @@ impl Config {
             filter_sub_action: None,
             components: vec![],
             edited_parts: None,
+            is_unattributed: false,
+            conversation_av_mode: None,
+            has_translation: false,
         }
     }
 

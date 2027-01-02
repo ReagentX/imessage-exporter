@@ -139,3 +139,52 @@ where
         },
     }
 }
+
+#[cfg(test)]
+mod translation_tests {
+    use imessage_database::{tables::messages::Message, util::query_context::QueryContext};
+
+    use crate::{
+        HTML, TXT,
+        app::export_type::ExportType,
+        exporters::shared::test_support::{config, render},
+    };
+
+    #[test]
+    fn only_the_translated_row_renders_a_translation() {
+        let config = config(ExportType::Txt);
+        let txt = TXT::new(&config).unwrap();
+        let html = HTML::new(&config).unwrap();
+
+        // Read the rows of `test.db` with the query that the export uses.
+        let context = QueryContext::default();
+        let mut statement = Message::stream_rows(
+            config.data_source.db(),
+            &config.data_source.capabilities,
+            &context,
+        )
+        .unwrap();
+        let mut translated = vec![];
+        for message in Message::rows(&mut statement, []).unwrap() {
+            let message = message.unwrap();
+            let in_txt = render(&txt, &message).contains(
+                "\nOh, il a traduit ce que j'ai envoyé !\nTranslated from:\nOh it translated what I sent!\n",
+            );
+            let in_html = render(&html, &message).contains(
+                "<span class=\"bubble\">Oh, il a traduit ce que j&apos;ai envoyé !</span>\n    <div class=\"translated\"><span class=\"bubble\">Oh it translated what I sent!</span></div>",
+            );
+            translated.push((message.rowid, in_txt, in_html));
+        }
+
+        // Two rows share a date, so the query does not fix their order.
+        translated.sort_unstable();
+        assert_eq!(
+            translated,
+            [
+                (123445, false, false),
+                (452567, false, false),
+                (548216, true, true)
+            ]
+        );
+    }
+}

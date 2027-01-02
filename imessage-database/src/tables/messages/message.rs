@@ -178,13 +178,15 @@
 */
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::Write,
     io::{Cursor, Read},
+    sync::LazyLock,
 };
 
 use chrono::{DateTime, TimeZone, Utc};
 use crabstep::TypedStreamDeserializer;
+use memchr::memmem::Finder;
 use plist::Value;
 use rusqlite::{CachedStatement, Connection, Params, Result, Statement};
 
@@ -196,7 +198,10 @@ use crate::{
         polls::Poll,
         text_effects::text_effect::TextEffect,
         translation::Translation,
-        variants::{Announcement, BalloonProvider, CustomBalloon, Tapback, TapbackAction, Variant},
+        variants::{
+            Announcement, BalloonProvider, CustomBalloon, KeptMessage, Tapback, TapbackAction,
+            UnknownEvent, Variant,
+        },
     },
     tables::{
         capabilities::Capabilities,
@@ -204,7 +209,10 @@ use crate::{
         messages::{
             body::{parse_body_legacy, parse_body_typedstream},
             columns::MessageColumns,
-            models::{BubbleComponent, FilterAction, GroupAction, Service, SharedLocation},
+            models::{
+                BubbleComponent, ConversationAVMode, FilterAction, GroupAction, Service,
+                SharedLocation, TranscriptLabel,
+            },
             query_parts::{from_clause, message_query, prepare_message_query},
         },
         table::{
@@ -219,6 +227,22 @@ use crate::{
         streamtyped,
     },
 };
+
+/// Searcher for the `rp` key (unsent part indexes) in the bytes of a binary
+/// `message_summary_info` plist: `0x52` marks a two-character ASCII string.
+/// Built once because we search the summary of nearly every row.
+static UNSENT_PARTS_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\x52rp"));
+
+/// Searcher for the first of two keys that mark translation metadata in the
+/// bytes of `message_summary_info`. Built once because we search the summary
+/// of every row.
+static TRANSLATION_LANGUAGE_KEY: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"translationLanguage"));
+
+/// Searcher for the second translation key, needed only for a summary that
+/// contains [`TRANSLATION_LANGUAGE_KEY`].
+static TRANSLATED_TEXT_KEY: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"translatedText"));
 
 /// Row from the `message` table, with body and edit metadata parsed during row decoding.
 #[derive(Debug)]
@@ -251,14 +275,20 @@ pub struct Message {
     pub item_type: i32,
     /// Additional handle used by shared-location and group-action messages.
     pub other_handle: Option<i32>,
-    /// Shared-location active/inactive flag.
-    pub share_status: bool,
-    /// Shared-location direction flag.
-    pub share_direction: Option<bool>,
+    /// Shared-location status code: `0` when sharing started, `1` when it stopped.
+    pub share_status: i32,
+    /// Shared-location direction code.
+    pub share_direction: Option<i32>,
     /// Group title carried by group-name-change messages.
     pub group_title: Option<String>,
     /// Group action code.
     pub group_action_type: i32,
+    /// Message action code; on a kept-message row (`item_type` 5), the kind
+    /// of message kept ([`KeptMessage`]). `None` if the column is absent,
+    /// `NULL`, or not an `i32`.
+    pub message_action_type: Option<i32>,
+    /// Messages' error code for the row; `0` for none.
+    pub error: i64,
     /// GUID of the message this row references.
     pub associated_message_guid: Option<String>,
     /// Type code for the associated message, used by [`variant`](Self::variant).
@@ -295,7 +325,25 @@ pub struct Message {
     /// The components of the message body, parsed by a [`TypedStreamDeserializer`] or [`streamtyped::parse()`]
     pub components: Vec<BubbleComponent>,
     /// Parsed edit/unsent metadata from `message_summary_info`.
+    /// `None` for a row with no edit date unless at least one part was unsent.
     pub edited_parts: Option<EditedMessage>,
+    /// `true` for a group event (`item_type` 1–3) with `true` or a nonzero
+    /// integer under `uat` in `message_summary_info`.
+    /// `false` for every other `item_type`.
+    pub is_unattributed: bool,
+    /// `conversationAVMode` from `message_summary_info` on a FaceTime or
+    /// SharePlay row (`item_type` 6). `None` for every other `item_type`, and
+    /// when the key is absent or not an unsigned integer. The default mode
+    /// in Messages for an absent key is [`ConversationAVMode::Video`].
+    pub conversation_av_mode: Option<ConversationAVMode>,
+    /// `true` when the bytes of `message_summary_info` contain both
+    /// `translationLanguage` and `translatedText`, for any `item_type`.
+    ///
+    /// The bytes are searched, not decoded: `true` means there is translation
+    /// metadata worth reading with [`get_translation`](Self::get_translation),
+    /// which can still fail. It is `false` if the query omitted
+    /// `message_summary_info`.
+    pub has_translation: bool,
 }
 
 // MARK: Rows
@@ -487,42 +535,119 @@ impl Message {
     }
 }
 
+/// Decode an unsigned `conversationAVMode` integer from `message_summary_info`.
+fn read_av_mode(summary: &Value) -> Option<ConversationAVMode> {
+    ConversationAVMode::from_code(
+        summary
+            .as_dictionary()?
+            .get("conversationAVMode")?
+            .as_unsigned_integer(),
+    )
+}
+
+/// `true` for `true` or a nonzero integer under `uat` in `message_summary_info`.
+fn marks_unattributed(summary: &Value) -> bool {
+    match summary.as_dictionary().and_then(|dict| dict.get("uat")) {
+        Some(Value::Boolean(flag)) => *flag,
+        Some(Value::Integer(int)) => int.as_signed() != Some(0),
+        _ => false,
+    }
+}
+
 // MARK: Impl
 impl Message {
     // MARK: Text Gen
     /// Populate body fields from supplied bytes without reading the database.
     ///
-    /// `None` represents an absent or unreadable input. `has_payload` is the
+    /// Use `None` for an absent or unreadable input. `has_payload` is the
     /// non-nullness of `payload_data`, including non-blob values.
-    /// Edit-summary bytes are parsed only when [`Self::is_edited`] is true.
+    /// Parse summary bytes only for:
     ///
-    /// Parsing is best effort: text recovery failures preserve parsed body
-    /// components and edit metadata.
+    /// - rows with an edit date ([`Self::date_edited`]), to populate [`Self::edited_parts`];
+    /// - rows with no edit date whose summary contains the bytes of the `rp` key,
+    ///   to populate [`Self::edited_parts`] if at least one part was unsent;
+    /// - group events (`item_type` 1–3), to populate [`Self::is_unattributed`];
+    /// - FaceTime or SharePlay rows (`item_type` 6), to populate [`Self::conversation_av_mode`].
+    ///
+    /// Search the summary bytes of every row, without parsing them, to populate
+    /// [`Self::has_translation`].
+    ///
+    /// Parsing is best effort: preserve parsed body components and edit
+    /// metadata if text cannot be recovered. If only some parts were unsent and
+    /// the body yields no content for the others, use the plain text instead.
+    /// If every part was unsent, ignore any content left on the row.
     pub(super) fn parse_body(
         &mut self,
         attributed_body: Option<&[u8]>,
         message_summary_info: Option<&[u8]>,
         has_payload: bool,
     ) {
-        let edited_parts = self
-            .is_edited()
-            .then_some(message_summary_info)
-            .flatten()
-            .and_then(|bytes| Value::from_reader(Cursor::new(bytes)).ok())
+        // Few summaries contain the first key, so nearly every row costs one search.
+        self.has_translation = message_summary_info.is_some_and(|bytes| {
+            TRANSLATION_LANGUAGE_KEY.find(bytes).is_some()
+                && TRANSLATED_TEXT_KEY.find(bytes).is_some()
+        });
+
+        // Check whether summary fields are needed before parsing the plist: we decode every row here.
+        let is_group_event = matches!(self.item_type, 1..=3);
+        let is_shareplay = self.is_shareplay();
+        let has_edit_date = self.date_edited != 0;
+        let summary = message_summary_info
+            .filter(|bytes| {
+                is_group_event
+                    || is_shareplay
+                    || has_edit_date
+                    || UNSENT_PARTS_KEY.find(bytes).is_some()
+            })
+            .and_then(|bytes| Value::from_reader(Cursor::new(bytes)).ok());
+
+        // The key bytes can also occur inside other data. Without an edit date,
+        // only an unsent part shows that the message changed.
+        self.edited_parts = summary
             .as_ref()
-            .and_then(|payload| EditedMessage::from_map(payload).ok());
+            .and_then(|payload| EditedMessage::from_map(payload).ok())
+            .filter(|edited| {
+                has_edit_date
+                    || edited
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part.status, EditStatus::Unsent))
+            });
+        let is_unattributed = is_group_event && summary.as_ref().is_some_and(marks_unattributed);
+        let conversation_av_mode = summary
+            .as_ref()
+            .filter(|_| is_shareplay)
+            .and_then(read_av_mode);
 
         // Initialize variables for the text, components, and balloon bundle ID that will be parsed from the body
         let mut text = None;
         let mut components = vec![];
         let mut balloon_bundle_id = None;
+        let mut lacks_content = false;
 
         if let Some(body) = attributed_body {
+            // An empty column is not recovered text: with it in place of `None`,
+            // the legacy parser below would never run.
+            let plain_text = || self.text.clone().filter(|text| !text.is_empty());
+
             // Attempt to deserialize the typedstream data
             let mut typedstream = TypedStreamDeserializer::new(body);
-            match parse_body_typedstream(typedstream.iter_root().ok(), edited_parts.as_ref()) {
+            match parse_body_typedstream(typedstream.iter_root().ok(), self.edited_parts.as_ref()) {
                 Some(parsed) => {
                     text = parsed.text;
+
+                    // Retracted components come from the edit metadata, not the
+                    // body. If the body adds nothing to them, the parts that were
+                    // not unsent survive only in the plain text.
+                    lacks_content = !self.is_fully_unsent()
+                        && !parsed.components.is_empty()
+                        && parsed
+                            .components
+                            .iter()
+                            .all(|part| matches!(part, BubbleComponent::Retracted));
+                    if lacks_content && text.as_deref().is_none_or(str::is_empty) {
+                        text = plain_text().or(text);
+                    }
 
                     // Single-link messages can render as URL previews even
                     // when `balloon_bundle_id` is missing.
@@ -551,7 +676,7 @@ impl Message {
                 }
                 None => {
                     // Typedstream failed entirely; try self.text before legacy parser
-                    text = self.text.clone();
+                    text = plain_text();
                 }
             }
 
@@ -568,14 +693,26 @@ impl Message {
         let balloon_bundle_id = balloon_bundle_id.or_else(|| self.balloon_bundle_id.clone());
 
         // If typedstream did not produce components, derive simple text ranges.
-        if components.is_empty() && text.is_some() {
+        if (components.is_empty() || lacks_content)
+            && text.as_deref().is_some_and(|text| !text.is_empty())
+        {
             components = parse_body_legacy(&text);
+        }
+
+        // Something the sender unsent must never be displayed: if every part was
+        // unsent, a body, text, or app data left on the row is not content. With
+        // no body or text, unsent parts are recorded only in the edit metadata.
+        if (components.is_empty() || self.is_fully_unsent())
+            && let Some(parsed) = parse_body_typedstream(None, self.edited_parts.as_ref())
+        {
+            components = parsed.components;
         }
 
         self.text = text;
         self.components = components;
-        self.edited_parts = edited_parts;
         self.balloon_bundle_id = balloon_bundle_id;
+        self.is_unattributed = is_unattributed;
+        self.conversation_av_mode = conversation_av_mode;
     }
 
     // MARK: Dates
@@ -671,28 +808,31 @@ impl Message {
         self.expressive_send_style_id.is_some()
     }
 
-    /// `true` when the message has a [URL preview](crate::message_types::url).
+    /// `true` when the message has a [URL preview](crate::message_types::url),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_url(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::URL))
+        matches!(self.custom_balloon(), Some(CustomBalloon::URL))
     }
 
-    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage).
+    /// `true` when the message is a [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage),
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_handwriting(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Handwriting))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Handwriting))
     }
 
-    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message.
+    /// `true` when the message is a [`Digital Touch`](crate::message_types::digital_touch) message,
+    /// [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_digital_touch(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::DigitalTouch))
+        matches!(self.custom_balloon(), Some(CustomBalloon::DigitalTouch))
     }
 
-    /// `true` when the message is a [`Poll`].
+    /// `true` when the message is a [`Poll`], [edited or not](Self::custom_balloon).
     #[must_use]
     pub fn is_poll(&self) -> bool {
-        matches!(self.variant(), Variant::App(CustomBalloon::Polls))
+        matches!(self.custom_balloon(), Some(CustomBalloon::Polls))
     }
 
     /// `true` when the message is a [`PollVote`](crate::message_types::polls::PollVote).
@@ -701,16 +841,22 @@ impl Message {
         self.associated_message_type == Some(4000)
     }
 
-    /// `true` when the message adds or updates poll options.
+    /// `true` when the message adds or updates poll options, edited or not.
     #[must_use]
     pub fn is_poll_update(&self) -> bool {
-        matches!(self.variant(), Variant::PollUpdate)
+        matches!(self.get_app_variant(), Some(Variant::PollUpdate))
     }
 
-    /// `true` when the message was [`edited`](crate::message_types::edited).
+    /// `true` when the message has [edited or unsent](crate::message_types::edited) parts:
+    /// [`date_edited`](Self::date_edited) is nonzero or [`edited_parts`](Self::edited_parts)
+    /// is populated.
+    ///
+    /// Messages can store an unsent message with no edit date. For such a row,
+    /// the result depends on body parsing: it is `false` if the query omitted
+    /// `message_summary_info`.
     #[must_use]
     pub fn is_edited(&self) -> bool {
-        self.date_edited != 0
+        self.date_edited != 0 || self.edited_parts.is_some()
     }
 
     /// `true` when the specified message component was [edited](crate::message_types::edited::EditStatus::Edited).
@@ -724,13 +870,19 @@ impl Message {
         false
     }
 
-    /// `true` when all message components were [unsent](crate::message_types::edited::EditStatus::Unsent).
+    /// `true` when the message has at least one component and all of them were
+    /// [unsent](crate::message_types::edited::EditStatus::Unsent).
+    ///
+    /// A [`subject`](Self::subject) can remain on such a message; see
+    /// [`get_announcement`](Self::get_announcement).
     #[must_use]
     pub fn is_fully_unsent(&self) -> bool {
         self.edited_parts.as_ref().is_some_and(|ep| {
-            ep.parts
-                .iter()
-                .all(|part| matches!(part.status, EditStatus::Unsent))
+            !ep.parts.is_empty()
+                && ep
+                    .parts
+                    .iter()
+                    .all(|part| matches!(part.status, EditStatus::Unsent))
         })
     }
 
@@ -748,10 +900,19 @@ impl Message {
         self.num_replies > 0
     }
 
-    /// `true` when the message indicates a sent audio message was kept.
+    /// `true` for kept-message rows (`item_type` 5).
     #[must_use]
-    pub fn is_kept_audio_message(&self) -> bool {
+    pub fn is_kept_message(&self) -> bool {
         self.item_type == 5
+    }
+
+    /// `true` for a failed group event: `item_type` 1–3 with nonzero low 32
+    /// bits in [`error`](Self::error), matching the check in Messages.
+    /// `false` for every other row: we have not verified the meaning of
+    /// nonzero `error` values for other item types.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self.item_type, 1..=3) && self.error & 0xFFFF_FFFF != 0
     }
 
     /// `true` when the message is a [SharePlay/FaceTime](crate::message_types::variants::Variant::SharePlay) message.
@@ -761,32 +922,38 @@ impl Message {
     }
 
     /// `true` when the message was sent by the database owner.
+    ///
+    /// For a shared location (`item_type` 4), treat a `NULL`
+    /// [`share_direction`](Self::share_direction) as `0`, as in
+    /// [`shared_location_kind`](Self::shared_location_kind).
     #[must_use]
     pub fn is_from_me(&self) -> bool {
         // Share direction and other handle are only populated for shared location messages,
         // so this check is only necessary for those
         if self.item_type == 4
-            && let (Some(other_handle), Some(share_direction)) =
-                (self.other_handle, self.share_direction)
+            && let Some(other_handle) = self.other_handle
         {
-            self.is_from_me || other_handle != 0 && !share_direction
+            self.is_from_me || other_handle != 0 && self.share_direction.unwrap_or(0) == 0
         } else {
             self.is_from_me
         }
     }
 
-    /// Returns the [`SharedLocation`] when the message is a legacy
-    /// shared-location event.
+    /// Return the [`SharedLocation`] for a legacy shared-location event.
+    ///
+    /// Return `None` unless [`share_status`](Self::share_status) and
+    /// [`share_direction`](Self::share_direction) are both `0` or `1`: those
+    /// are the only pairs with started or stopped text in Messages. Treat a
+    /// `NULL` direction as `0`, matching an integer read of `NULL`.
     #[must_use]
     pub fn shared_location_kind(&self) -> Option<SharedLocation> {
-        if self.item_type == 4 && self.group_action_type == 0 {
-            Some(if self.share_status {
-                SharedLocation::Stopped
-            } else {
-                SharedLocation::Started
-            })
-        } else {
-            None
+        if self.item_type != 4 || !matches!(self.share_direction, None | Some(0 | 1)) {
+            return None;
+        }
+        match self.share_status {
+            0 => Some(SharedLocation::Started),
+            1 => Some(SharedLocation::Stopped),
+            _ => None,
         }
     }
 
@@ -817,26 +984,6 @@ impl Message {
         self.chat_id.or(self.deleted_from)
     }
 
-    /// `true` when the message summary includes translation metadata.
-    pub fn has_translation(&self, db: &Connection) -> bool {
-        // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
-        // `7472616E736C6174656454657874` -> "translatedText"
-        let query = format!(
-            "SELECT ROWID FROM {MESSAGE} 
-                WHERE message_summary_info IS NOT NULL 
-                AND length(message_summary_info) > 61 
-                AND instr(message_summary_info, X'7472616E736C6174696F6E4C616E6775616765') > 0 
-                AND instr(message_summary_info, X'7472616E736C6174656454657874') > 0 
-                AND ROWID = ?"
-        );
-        if let Ok(mut statement) = db.prepare_cached(&query) {
-            let result: Result<i32, _> = statement.query_row([self.rowid], |row| row.get(0));
-            result.is_ok()
-        } else {
-            false
-        }
-    }
-
     /// Parse translation metadata for the message.
     pub fn get_translation(&self, db: &Connection) -> Result<Option<Translation>, MessageError> {
         if let Some(payload) = self.message_summary_info(db) {
@@ -845,27 +992,23 @@ impl Message {
         Ok(None)
     }
 
-    /// Cache message GUIDs whose summaries include translation metadata.
-    pub fn cache_translations(db: &Connection) -> Result<HashSet<String>, TableError> {
-        // `7472616E736C6174696F6E4C616E6775616765` -> "translationLanguage"
-        // `7472616E736C6174656454657874` -> "translatedText"
-        let query = format!(
-            "SELECT guid FROM {MESSAGE} 
-                WHERE message_summary_info IS NOT NULL 
-                AND length(message_summary_info) > 61 
-                AND instr(message_summary_info, X'7472616E736C6174696F6E4C616E6775616765') > 0 
-                AND instr(message_summary_info, X'7472616E736C6174656454657874') > 0"
-        );
-
-        let mut statement = db.prepare(&query)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-
-        let mut guids = HashSet::new();
-        for guid_result in rows {
-            guids.insert(guid_result?);
-        }
-
-        Ok(guids)
+    /// Read the sender label of a message in a shared Emergency SOS transcript
+    /// ([`Chat::is_emergency_transcript`](crate::tables::chat::Chat::is_emergency_transcript)).
+    ///
+    /// Calling this reads a `BLOB` from the database.
+    ///
+    /// The label is the integer under `tsmt` in `message_summary_info`. Return
+    /// `None` if the summary or the key is missing, or if the value is `0`,
+    /// negative, or not an integer: none of these has a label in Messages. The
+    /// key was read from Apple's code and not seen in a real database.
+    #[must_use]
+    pub fn get_transcript_label(&self, db: &Connection) -> Option<TranscriptLabel> {
+        TranscriptLabel::from_code(
+            self.message_summary_info(db)?
+                .as_dictionary()?
+                .get("tsmt")?
+                .as_unsigned_integer(),
+        )
     }
 
     /// Parse the group action encoded by the message.
@@ -1143,6 +1286,10 @@ impl Message {
 
     // MARK: Variant
     /// Classify the message using its associated-message fields and app balloon bundle ID.
+    ///
+    /// Every message with [edited or unsent](Self::is_edited) parts is
+    /// [`Variant::Edited`]; read its app balloon with
+    /// [`custom_balloon`](Self::custom_balloon).
     #[must_use]
     pub fn variant(&'_ self) -> Variant<'_> {
         // Edited messages expose their original type through `edited_parts`.
@@ -1175,9 +1322,37 @@ impl Message {
         Variant::Normal
     }
 
-    /// Classify app-message variants from the balloon bundle ID.
+    /// Return the app balloon of the message, whatever its edit state.
+    ///
+    /// For a message with [edited or unsent](Self::is_edited) parts,
+    /// [`variant`](Self::variant) is [`Variant::Edited`] and does not name the
+    /// balloon. Such a message has one only if its
+    /// [`components`](Self::components) include [`BubbleComponent::App`]: after
+    /// every part is unsent, the bundle ID left on the row is not content.
+    ///
+    /// Return `None` for a poll vote or [poll update](Self::is_poll_update):
+    /// both belong to the original poll.
+    #[must_use]
+    pub fn custom_balloon(&self) -> Option<CustomBalloon<'_>> {
+        match self.get_app_variant()? {
+            Variant::App(balloon) => Some(balloon),
+            _ => None,
+        }
+    }
+
+    /// Classify app-message variants from the balloon bundle ID, whatever the
+    /// edit state of the message.
     #[must_use]
     fn get_app_variant(&self) -> Option<Variant<'_>> {
+        // Any other type is a tapback, a poll vote, or unknown, whatever its bundle ID.
+        if !matches!(self.associated_message_type, Some(0 | 2 | 3)) {
+            return None;
+        }
+        // The bundle ID stays on the row after the app content is unsent.
+        if self.is_edited() && !self.components.contains(&BubbleComponent::App) {
+            return None;
+        }
+
         let bundle_id = parse_balloon_bundle_id(self.balloon_bundle_id.as_deref())?;
         let custom = match bundle_id {
             "com.apple.messages.URLBalloonProvider" => CustomBalloon::URL,
@@ -1238,21 +1413,52 @@ impl Message {
     }
 
     /// Parse the announcement represented by this message.
+    ///
+    /// A [fully unsent](Self::is_fully_unsent) message is an announcement only
+    /// if its [`subject`](Self::subject) is absent or empty: Messages still
+    /// displays the subject after every part is unsent.
+    ///
+    /// An event that we do not recognize is an [`Announcement::UnknownEvent`]
+    /// only if the row has nothing else to display: no subject and no body
+    /// [`components`](Self::components). Otherwise, return `None`: the codes can
+    /// belong to a new kind of message, and an announcement would replace its
+    /// content. Attachments do not count by themselves, because they are
+    /// displayed through the components that refer to them.
     #[must_use]
     pub fn get_announcement(&'_ self) -> Option<Announcement<'_>> {
         if let Some(action) = self.group_action() {
             return Some(Announcement::GroupAction(action));
         }
 
-        if self.is_fully_unsent() {
+        if self.is_fully_unsent() && self.subject.as_deref().is_none_or(str::is_empty) {
             return Some(Announcement::FullyUnsent);
         }
 
-        if self.is_kept_audio_message() {
-            return Some(Announcement::AudioMessageKept);
+        if self.is_kept_message() {
+            return Some(Announcement::MessageKept(KeptMessage::from_code(
+                self.message_action_type,
+            )));
         }
 
-        None
+        let unknown = match self.item_type {
+            // All type-2 rows are handled in `group_action`; only unmapped type-1 and type-3
+            // group events remain here.
+            1 | 3 => UnknownEvent::Group {
+                item_type: self.item_type,
+                group_action_type: self.group_action_type,
+            },
+            4 if self.shared_location_kind().is_none() => UnknownEvent::Location {
+                share_status: self.share_status,
+                share_direction: self.share_direction,
+            },
+            7 => return Some(Announcement::TranscriptSharingStopped),
+            8 => return Some(Announcement::EmergencyLocationSent),
+            0..=6 => return None,
+            other => UnknownEvent::ItemType(other),
+        };
+        let is_empty =
+            self.subject.as_deref().is_none_or(str::is_empty) && self.components.is_empty();
+        is_empty.then_some(Announcement::UnknownEvent(unknown))
     }
 
     /// Parse the message service.
@@ -1288,10 +1494,9 @@ impl Message {
     ///
     /// This column contains data used by [`HandwrittenMessage`](crate::message_types::handwriting::HandwrittenMessage)s.
     pub fn raw_payload_data(&self, db: &Connection) -> Option<Vec<u8>> {
-        let mut buf = Vec::new();
-        open_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?
-            .read_to_end(&mut buf)
-            .ok()?;
+        let mut blob = open_blob(db, MESSAGE, MESSAGE_PAYLOAD, self.rowid.into())?;
+        let mut buf = Vec::with_capacity(blob.len());
+        blob.read_to_end(&mut buf).ok()?;
         Some(buf)
     }
 
@@ -1302,10 +1507,9 @@ impl Message {
     /// This column contains data used by [`edited`](crate::message_types::edited) iMessages.
     pub fn message_summary_info(&self, db: &Connection) -> Option<Value> {
         // Bulk-read the blob, then parse from memory.
-        let mut buf = Vec::new();
-        open_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?
-            .read_to_end(&mut buf)
-            .ok()?;
+        let mut blob = open_blob(db, MESSAGE, MESSAGE_SUMMARY_INFO, self.rowid.into())?;
+        let mut buf = Vec::with_capacity(blob.len());
+        blob.read_to_end(&mut buf).ok()?;
         Value::from_reader(Cursor::new(buf)).ok()
     }
 
@@ -1417,10 +1621,12 @@ impl Message {
             is_read: false,
             item_type: 0,
             other_handle: None,
-            share_status: false,
+            share_status: 0,
             share_direction: None,
             group_title: None,
             group_action_type: 0,
+            message_action_type: None,
+            error: 0,
             associated_message_guid: None,
             associated_message_type: None,
             balloon_bundle_id: None,
@@ -1437,6 +1643,9 @@ impl Message {
             filter_sub_action: None,
             components: vec![],
             edited_parts: None,
+            is_unattributed: false,
+            conversation_av_mode: None,
+            has_translation: false,
         }
     }
 }
@@ -1495,5 +1704,80 @@ mod diagnostic_tests {
         let diagnostic = Message::run_diagnostic(&db).unwrap();
 
         assert_eq!(diagnostic.recoverable_messages, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod shared_location_tests {
+    use crate::tables::messages::{Message, models::SharedLocation};
+
+    fn location(status: i32, direction: Option<i32>) -> Message {
+        let mut message = Message::blank();
+        message.item_type = 4;
+        message.share_status = status;
+        message.share_direction = direction;
+        message
+    }
+
+    #[test]
+    fn maps_status_and_direction_zero_or_one() {
+        for direction in [0, 1] {
+            assert_eq!(
+                location(0, Some(direction)).shared_location_kind(),
+                Some(SharedLocation::Started)
+            );
+            assert_eq!(
+                location(1, Some(direction)).shared_location_kind(),
+                Some(SharedLocation::Stopped)
+            );
+        }
+    }
+
+    #[test]
+    fn maps_null_direction_as_zero() {
+        assert_eq!(
+            location(1, None).shared_location_kind(),
+            Some(SharedLocation::Stopped)
+        );
+    }
+
+    #[test]
+    fn null_direction_has_the_same_sender_as_zero() {
+        for (other_handle, is_from_me) in [(None, false), (Some(0), false), (Some(7), true)] {
+            for direction in [None, Some(0)] {
+                let mut message = location(0, direction);
+                message.other_handle = other_handle;
+                assert_eq!(
+                    message.is_from_me(),
+                    is_from_me,
+                    "{other_handle:?}, {direction:?}"
+                );
+            }
+        }
+
+        let mut received = location(0, Some(1));
+        received.other_handle = Some(7);
+        assert!(!received.is_from_me());
+
+        let mut other_type = location(0, None);
+        other_type.other_handle = Some(7);
+        other_type.item_type = 0;
+        assert!(!other_type.is_from_me());
+    }
+
+    #[test]
+    fn maps_regardless_of_group_action_type() {
+        let mut message = location(1, Some(0));
+        message.group_action_type = 1;
+        assert_eq!(
+            message.shared_location_kind(),
+            Some(SharedLocation::Stopped)
+        );
+    }
+
+    #[test]
+    fn leaves_other_status_or_direction_unmapped() {
+        assert_eq!(location(2, Some(0)).shared_location_kind(), None);
+        assert_eq!(location(0, Some(2)).shared_location_kind(), None);
     }
 }

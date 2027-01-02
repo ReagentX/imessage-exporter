@@ -24,14 +24,16 @@ pub fn format_timestamp(timestamp: i64, zone: &Zone) -> String {
     }
 }
 
-/// Compute the formatted timestamp and read receipt for a message.
-/// Returns `(formatted_date, read_receipt)` where `read_receipt` is
-/// empty if there is no read receipt data.
+/// Return `(formatted_date, read_receipt)` for a message.
+///
+/// Use an empty `read_receipt` without read receipt data or with
+/// `config.options.show_read_receipts` set to `false`.
 pub fn message_time(config: &Config, message: &Message) -> (String, String) {
     let zone = &config.options.timezone;
     let date = format_message_date(message, zone);
     let mut read_receipt = String::new();
-    if let Some(time) = message.time_until_read(zone)
+    if config.options.show_read_receipts
+        && let Some(time) = message.time_until_read(zone)
         && !time.is_empty()
     {
         let who = if message.is_from_me() {
@@ -78,6 +80,19 @@ mod tests {
         let (date, read) = message_time(&config, &msg);
         assert_eq!(date, "May 17, 2022  5:29:42 PM");
         assert_eq!(read, "(Read by you after 1 hour, 49 seconds)");
+    }
+
+    #[test]
+    fn message_time_read_receipts_disabled() {
+        let mut config = make_config_with_custom_name(None);
+        config.options.show_read_receipts = false;
+        let mut msg = Config::fake_message();
+        msg.date = 674526582885055488;
+        msg.date_delivered = 674526582885055488;
+        msg.date_read = 674530231992568192;
+        let (date, read) = message_time(&config, &msg);
+        assert_eq!(date, "May 17, 2022  5:29:42 PM");
+        assert!(read.is_empty(), "expected empty read receipt, got {read:?}");
     }
 
     #[test]

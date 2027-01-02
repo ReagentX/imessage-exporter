@@ -16,7 +16,7 @@ use imessage_database::{
     tables::{
         messages::{
             Message,
-            models::{AttachmentMeta, AttributedRange, BubbleComponent},
+            models::{AttachmentMeta, AttributedRange, BubbleComponent, ConversationAVMode},
         },
         table::FITNESS_RECEIVER,
     },
@@ -143,6 +143,22 @@ fn can_format_html_from_them_custom_name_read() {
     assert_eq!(actual, expected);
 }
 
+/// FaceTime or SharePlay row at `SAMPLE_DATE` with `mode`.
+fn conversation(mode: Option<ConversationAVMode>) -> Message {
+    let mut message = Config::fake_message();
+    message.date = SAMPLE_DATE;
+    message.item_type = 6;
+    message.conversation_av_mode = mode;
+    message
+}
+
+/// Rendered HTML for a FaceTime or SharePlay row whose marker is `marker`.
+fn conversation_html(marker: &str) -> String {
+    format!(
+        "<div class=\"message\">\n    <div class=\"received\">\n        <p>\n            <span class=\"timestamp\">\n                <a title=\"Reveal in Messages app\" href=\"sms://open?message-guid=\">May 17, 2022  5:29:42 PM</a>\n                \n            </span>\n            \n            <span class=\"sender\">Me</span>\n        </p>\n        \n        \n        \n        <span class=\"shareplay\">{marker}</span>\n        \n        \n        \n        \n    </div>\n</div>\n"
+    )
+}
+
 #[test]
 fn can_format_html_shareplay() {
     let mut config = config(ExportType::Html);
@@ -150,14 +166,30 @@ fn can_format_html_shareplay() {
 
     let exporter = HTML::new(&config).unwrap();
 
-    let mut message = Config::fake_message();
-    message.date = SAMPLE_DATE;
-    message.item_type = 6;
+    let message = conversation(Some(ConversationAVMode::AVLess));
 
     let actual = render(&exporter, &message);
-    let expected = "<div class=\"message\">\n    <div class=\"received\">\n        <p>\n            <span class=\"timestamp\">\n                <a title=\"Reveal in Messages app\" href=\"sms://open?message-guid=\">May 17, 2022  5:29:42 PM</a>\n                \n            </span>\n            \n            <span class=\"sender\">Me</span>\n        </p>\n        \n        \n        \n        <span class=\"shareplay\"><hr>SharePlay Message Ended</span>\n        \n        \n        \n        \n    </div>\n</div>\n";
+    let expected = conversation_html("<hr>SharePlay Message Ended");
 
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn can_format_html_facetime() {
+    let mut config = config(ExportType::Html);
+    with_me(&mut config);
+
+    let exporter = HTML::new(&config).unwrap();
+
+    let expected = conversation_html("<hr>FaceTime Call Ended");
+    for mode in [
+        Some(ConversationAVMode::Audio),
+        Some(ConversationAVMode::Video),
+        Some(ConversationAVMode::Unknown(3)),
+        None,
+    ] {
+        assert_eq!(render(&exporter, &conversation(mode)), expected, "{mode:?}");
+    }
 }
 
 #[test]
@@ -371,8 +403,8 @@ fn can_format_html_started_sharing_location_me() {
     let mut message = Config::fake_message();
     message.is_from_me = false;
     message.other_handle = Some(2);
-    message.share_status = false;
-    message.share_direction = Some(false);
+    message.share_status = 0;
+    message.share_direction = Some(0);
     message.item_type = 4;
 
     let actual = render(&exporter, &message);
@@ -389,8 +421,8 @@ fn can_format_html_stopped_sharing_location_me() {
     let mut message = Config::fake_message();
     message.is_from_me = false;
     message.other_handle = Some(2);
-    message.share_status = true;
-    message.share_direction = Some(false);
+    message.share_status = 1;
+    message.share_direction = Some(0);
     message.item_type = 4;
 
     let actual = render(&exporter, &message);
@@ -408,8 +440,8 @@ fn can_format_html_started_sharing_location_them() {
     message.handle_id = None;
     message.is_from_me = false;
     message.other_handle = Some(0);
-    message.share_status = false;
-    message.share_direction = Some(false);
+    message.share_status = 0;
+    message.share_direction = Some(0);
     message.item_type = 4;
 
     let actual = render(&exporter, &message);
@@ -427,8 +459,8 @@ fn can_format_html_stopped_sharing_location_them() {
     message.handle_id = None;
     message.is_from_me = false;
     message.other_handle = Some(0);
-    message.share_status = true;
-    message.share_direction = Some(false);
+    message.share_status = 1;
+    message.share_direction = Some(0);
     message.item_type = 4;
 
     let actual = render(&exporter, &message);
@@ -767,7 +799,9 @@ fn edited_message_inlines_memoji_sticker() {
                     guid: None,
                 },
             ],
+            unsend_failed: false,
         }],
+        unsupported_handles: vec![],
     });
 
     let mut memoji = make_static_sticker();
@@ -936,13 +970,11 @@ fn translated_message_with_inline_sticker_uses_block_path() {
     // block-style rendering–including stickers–so the bubble's
     // semantics stay consistent (a translated text bubble alongside an
     // inline-style sticker would look incoherent).
-    let mut config = config(ExportType::Html);
-    let test_guid = "TRANSLATED-STICKER-GUID-0001".to_string();
-    config.translated_messages.insert(test_guid.clone());
+    let config = config(ExportType::Html);
     let exporter = HTML::new(&config).unwrap();
 
     let mut message = Config::fake_message();
-    message.guid = test_guid;
+    message.has_translation = true;
     message.text = Some("\u{FFFC}".to_string());
     message.components = vec![BubbleComponent::Run(vec![AttributedRange::attachment(
         0,
@@ -971,14 +1003,12 @@ fn translated_message_with_inline_sticker_keeps_text_and_sticker() {
     // The translation itself is fetched from the DB via `get_translation`, so
     // with no translation row this renders as a plain bubble: the regression
     // being guarded is the lost text/sticker, not the translation lookup.
-    let mut config = config(ExportType::Html);
-    let test_guid = "TRANSLATED-INLINE-TEXT-0001".to_string();
-    config.translated_messages.insert(test_guid.clone());
+    let config = config(ExportType::Html);
     let exporter = HTML::new(&config).unwrap();
 
     let sticker_guid = "F2C223DB-0140-4D49-B38A-C1A3553B4CBA";
     let mut message = Config::fake_message();
-    message.guid = test_guid;
+    message.has_translation = true;
     message.text = Some("Look at this \u{FFFC} now".to_string());
     message.components = vec![BubbleComponent::Run(vec![
         AttributedRange::text(0, 13, vec![TextEffect::Default]),
@@ -1046,12 +1076,15 @@ fn edited_text_part_flushes_block_but_sibling_sticker_inlines() {
             EditedMessagePart {
                 status: EditStatus::Edited,
                 edit_history: vec![],
+                unsend_failed: false,
             },
             EditedMessagePart {
                 status: EditStatus::Original,
                 edit_history: vec![],
+                unsend_failed: false,
             },
         ],
+        unsupported_handles: vec![],
     });
     message.date_edited = SAMPLE_DATE;
 
@@ -1314,11 +1347,7 @@ fn can_format_html_translated_message() {
     let mut options = Options::fake_options(ExportType::Html);
     options.attachment_manager.mode = AttachmentManagerMode::Clone;
 
-    let mut config = Config::fake_app(options);
-    config
-        .translated_messages
-        .insert("56FE94B9-2345-4A3C-A57F-949BDDDDF9FF".to_string());
-
+    let config = Config::fake_app(options);
     let exporter = HTML::new(&config).unwrap();
 
     let parsed = Message::from_guid(
@@ -1332,6 +1361,7 @@ fn can_format_html_translated_message() {
         rowid: parsed.rowid,
         text: parsed.text,
         components: parsed.components,
+        has_translation: true,
         ..Config::fake_message()
     };
 

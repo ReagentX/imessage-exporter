@@ -1,13 +1,14 @@
 /*!
  Column layout resolution and row decoding for the `message` table.
 
- To decode a [`Message`], read 36 columns whose ordinals differ per schema.
- In the composed query, the recognized columns are projected contiguously;
- in custom queries (such as `m.*` projections), derived columns may appear
- after every `message` column. To decode by name, we must scan the result-column
- names for each field of every row. Resolve the mapping once per statement
- through [`MessageColumns`] to avoid these repeated scans, then decode by
- ordinal. Reject layouts with missing required columns before decoding any rows.
+ To decode a [`Message`], read 38 columns at schema-specific ordinals.
+ In the composed query, we project the recognized columns contiguously.
+ In custom queries (such as `m.*` projections), we may need to read derived
+ columns after all columns in `message`. To decode by name, we must scan the
+ result-column names for each field of every row. Resolve the mapping once
+ per statement through [`MessageColumns`] to avoid these repeated scans, then
+ decode by ordinal. Reject layouts with missing required columns before
+ decoding any rows.
 */
 
 use rusqlite::{
@@ -23,7 +24,7 @@ use crate::tables::messages::Message;
 /// [`Capabilities`](crate::tables::capabilities::Capabilities) probes these
 /// names against the live schema; query composition projects exactly the
 /// subset that exists, qualified with `m.`.
-pub(crate) const MESSAGE_COLUMNS: [&str; 29] = [
+pub(crate) const MESSAGE_COLUMNS: [&str; 31] = [
     "rowid",
     "guid",
     "text",
@@ -42,6 +43,8 @@ pub(crate) const MESSAGE_COLUMNS: [&str; 29] = [
     "share_direction",
     "group_title",
     "group_action_type",
+    "message_action_type",
+    "error",
     "associated_message_guid",
     "associated_message_type",
     "balloon_bundle_id",
@@ -96,6 +99,8 @@ pub(super) struct MessageColumns {
     share_direction: Option<usize>,
     group_title: Option<usize>,
     group_action_type: Option<usize>,
+    message_action_type: Option<usize>,
+    error: Option<usize>,
     associated_message_guid: Option<usize>,
     associated_message_type: Option<usize>,
     balloon_bundle_id: Option<usize>,
@@ -118,7 +123,7 @@ impl MessageColumns {
     /// Number of mapped fields. Tests size unrecognized projections with it;
     /// resolution scans the complete result set independently.
     #[cfg(test)]
-    const FIELDS: usize = 36;
+    const FIELDS: usize = 38;
 
     /// Map every recognized column name to its ordinal. If a required column
     /// is absent, return [`Error::InvalidColumnName`] with the first missing
@@ -153,6 +158,8 @@ impl MessageColumns {
         let mut share_direction = None;
         let mut group_title = None;
         let mut group_action_type = None;
+        let mut message_action_type = None;
+        let mut error = None;
         let mut associated_message_guid = None;
         let mut associated_message_type = None;
         let mut balloon_bundle_id = None;
@@ -207,6 +214,8 @@ impl MessageColumns {
                 b"share_direction" => &mut share_direction,
                 b"group_title" => &mut group_title,
                 b"group_action_type" => &mut group_action_type,
+                b"message_action_type" => &mut message_action_type,
+                b"error" => &mut error,
                 b"associated_message_guid" => &mut associated_message_guid,
                 b"associated_message_type" => &mut associated_message_type,
                 b"balloon_bundle_id" => &mut balloon_bundle_id,
@@ -257,6 +266,8 @@ impl MessageColumns {
             share_direction,
             group_title,
             group_action_type,
+            message_action_type,
+            error,
             associated_message_guid,
             associated_message_type,
             balloon_bundle_id,
@@ -334,6 +345,8 @@ impl Message {
             share_direction: nullable(row, columns.share_direction),
             group_title: nullable(row, columns.group_title),
             group_action_type: defaulted(row, columns.group_action_type),
+            message_action_type: nullable(row, columns.message_action_type),
+            error: defaulted(row, columns.error),
             associated_message_guid: nullable(row, columns.associated_message_guid),
             associated_message_type: nullable(row, columns.associated_message_type),
             balloon_bundle_id: nullable(row, columns.balloon_bundle_id),
@@ -350,6 +363,9 @@ impl Message {
             filter_sub_action: nullable(row, columns.filter_sub_action),
             components: vec![],
             edited_parts: None,
+            is_unattributed: false,
+            conversation_av_mode: None,
+            has_translation: false,
         };
         message.parse_body(
             bytes(row, columns.attributed_body),
@@ -391,10 +407,12 @@ mod tests {
                 is_read: row.get("is_read").unwrap_or(false),
                 item_type: row.get("item_type").unwrap_or_default(),
                 other_handle: row.get("other_handle").unwrap_or(None),
-                share_status: row.get("share_status").unwrap_or(false),
+                share_status: row.get("share_status").unwrap_or(0),
                 share_direction: row.get("share_direction").unwrap_or(None),
                 group_title: row.get("group_title").unwrap_or(None),
                 group_action_type: row.get("group_action_type").unwrap_or(0),
+                message_action_type: row.get("message_action_type").unwrap_or(None),
+                error: row.get("error").unwrap_or(0),
                 associated_message_guid: row.get("associated_message_guid").unwrap_or(None),
                 associated_message_type: row.get("associated_message_type").unwrap_or(None),
                 balloon_bundle_id: row.get("balloon_bundle_id").unwrap_or(None),
@@ -411,6 +429,9 @@ mod tests {
                 filter_sub_action: row.get("filter_sub_action").unwrap_or(None),
                 components: vec![],
                 edited_parts: None,
+                is_unattributed: false,
+                conversation_av_mode: None,
+                has_translation: false,
             };
             let column = |name| row.as_ref().column_index(name).ok();
             message.parse_body(
@@ -449,6 +470,7 @@ mod tests {
             expressive_send_style_id TEXT,
             is_from_me INTEGER,
             group_action_type INTEGER,
+            error INTEGER,
             destination_caller_id TEXT,
             thread_originator_guid TEXT,
             text TEXT,
@@ -463,14 +485,14 @@ mod tests {
         INSERT INTO message (
             ROWID, guid, text, service, handle_id, destination_caller_id, subject, date,
             date_read, date_delivered, is_from_me, is_read, item_type, other_handle,
-            share_status, share_direction, group_title, group_action_type,
+            share_status, share_direction, group_title, group_action_type, error,
             associated_message_guid, associated_message_type, balloon_bundle_id,
             expressive_send_style_id, thread_originator_guid, thread_originator_part,
             date_edited, associated_message_emoji, filter_action, filter_sub_action
         ) VALUES (
             1, 'guid-one', 'hello', 'iMessage', 7, 'me@example.com', 'subject', 100,
             101, 102, 1, 1, 2, 8,
-            1, 0, 'group', 3,
+            1, 0, 'group', 3, 4294967296,
             'p:0/guid-two', 2000, 'com.apple.example',
             'style', 'guid-two', '0',
             103, '!', 2, 4
@@ -529,6 +551,8 @@ mod tests {
             ("share_direction", columns.share_direction),
             ("group_title", columns.group_title),
             ("group_action_type", columns.group_action_type),
+            ("message_action_type", columns.message_action_type),
+            ("error", columns.error),
             ("associated_message_guid", columns.associated_message_guid),
             ("associated_message_type", columns.associated_message_type),
             ("balloon_bundle_id", columns.balloon_bundle_id),
@@ -567,6 +591,18 @@ mod tests {
     fn assert_same_message(mapped: &Message, named: &Message) {
         assert_eq!(mapped.components, named.components, "components");
         assert_eq!(mapped.edited_parts, named.edited_parts, "edited_parts");
+        assert_eq!(
+            mapped.is_unattributed, named.is_unattributed,
+            "is_unattributed"
+        );
+        assert_eq!(
+            mapped.conversation_av_mode, named.conversation_av_mode,
+            "conversation_av_mode"
+        );
+        assert_eq!(
+            mapped.has_translation, named.has_translation,
+            "has_translation"
+        );
         assert_eq!(mapped.rowid, named.rowid, "rowid");
         assert_eq!(mapped.guid, named.guid, "guid");
         assert_eq!(mapped.text, named.text, "text");
@@ -597,6 +633,11 @@ mod tests {
             mapped.group_action_type, named.group_action_type,
             "group_action_type"
         );
+        assert_eq!(
+            mapped.message_action_type, named.message_action_type,
+            "message_action_type"
+        );
+        assert_eq!(mapped.error, named.error, "error");
         assert_eq!(
             mapped.associated_message_guid, named.associated_message_guid,
             "associated_message_guid"
@@ -767,6 +808,7 @@ mod tests {
         assert_eq!(first.date, 100);
         assert!(first.is_from_me);
         assert_eq!(first.item_type, 2);
+        assert_eq!(first.error, 1 << 32);
         assert_eq!(first.date_edited, 103);
         assert_eq!(first.associated_message_emoji.as_deref(), Some("!"));
         assert_eq!(first.filter_action, Some(2));
@@ -809,7 +851,35 @@ mod tests {
         assert_eq!(first.date_edited, 0);
         assert_eq!(first.filter_action, None);
         assert_eq!(first.item_type, 0);
+        assert_eq!(first.message_action_type, None);
+        assert_eq!(first.error, 0);
         assert!(!first.is_read);
+    }
+
+    #[test]
+    fn null_message_action_type_is_not_zero() {
+        let db = scrambled_db();
+        db.execute_batch(
+            "
+            ALTER TABLE message ADD COLUMN message_action_type INTEGER;
+            UPDATE message SET message_action_type = 0 WHERE ROWID = 1;
+            ",
+        )
+        .unwrap();
+
+        let mut stmt = prepared(&db);
+        let messages: Vec<Message> = Message::rows(&mut stmt, [])
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let codes: Vec<_> = messages
+            .iter()
+            .map(|message| (message.rowid, message.message_action_type))
+            .collect();
+        assert_eq!(codes, [(1, Some(0)), (2, None)]);
+
+        let capabilities = Capabilities::determine(&db).unwrap();
+        assert_paths_agree(&db, &message_query(&capabilities, None));
     }
 
     #[test]
