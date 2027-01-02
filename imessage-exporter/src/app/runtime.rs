@@ -32,7 +32,7 @@ use crate::{
     app::{
         compatibility::attachment_manager::AttachmentManagerMode, contacts::Name,
         data_source::DataSource, error::RuntimeError, export_type::ExportType, options::Options,
-        sanitizers::sanitize_filename,
+        read_ahead::read_ahead, sanitizers::sanitize_filename,
     },
     exporters::shared::driver::run_export,
 };
@@ -269,6 +269,11 @@ impl Config {
     /// Build application state and caches.
     pub fn new(options: Options) -> Result<Config, RuntimeError> {
         let data_source = DataSource::from(&options)?;
+
+        // Decrypting a backup already leaves its database in the file cache
+        if data_source.backup.is_none() {
+            let _ = read_ahead(options.get_db_path());
+        }
 
         eprintln!("Building cache...");
         eprintln!("  [1/4] Caching chats...");

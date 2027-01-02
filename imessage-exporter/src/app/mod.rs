@@ -7,6 +7,7 @@ pub mod export_type;
 pub mod file_times;
 pub mod options;
 pub mod progress;
+pub mod read_ahead;
 pub mod runtime;
 pub mod sanitizers;
 pub mod zone;
